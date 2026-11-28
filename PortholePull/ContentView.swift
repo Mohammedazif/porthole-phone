@@ -309,12 +309,12 @@ struct ContentView: View {
         case .sendPicker(let peer):
             SendFilePicker { urls in
                 if !urls.isEmpty { pendingSend = SendSelection(picks: urls.map(SendPick.file), peer: peer) }
-                activeSheet = nil
+                closePicker()
             }
         case .sendPhotoPicker(let peer):
             SendPhotoPicker { picks in
                 if !picks.isEmpty { pendingSend = SendSelection(picks: picks, peer: peer) }
-                activeSheet = nil
+                closePicker()
             }
         case .sendReview(let peer):
             SendFilesSheet(sender: fileSender, client: client, peer: peer)
@@ -331,6 +331,18 @@ struct ContentView: View {
             }
         case .clipboard(let item):
             ClipboardHistorySheet(item: item, client: client)
+        }
+    }
+
+    /// The pickers close themselves, and iOS doesn't always tell SwiftUI, so
+    /// the review sheet would wait for some other tap. Carry on regardless.
+    private func closePicker() {
+        activeSheet = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            guard activeSheet == nil else { return }
+            if case .sendPicker? = lastSheet { lastSheet = nil }
+            if case .sendPhotoPicker? = lastSheet { lastSheet = nil }
+            presentNextSheet()
         }
     }
 

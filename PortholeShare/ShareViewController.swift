@@ -994,6 +994,12 @@ private final class ShareTransfer {
             // A PC that takes the checksum after the file: iOS's copy is taken
             // over as it is (no second copy, no reading through first).
             if peer.receiveVersion >= 4, let bytes = try? TransferMeasure.takeOver(url, to: directory.appendingPathComponent(name)) {
+                // Counted as Porthole's own copy, as a copy made here would be.
+                do { try batch.reserve(bytes) }
+                catch {
+                    try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+                    throw error
+                }
                 return .item(Item(url: directory.appendingPathComponent(name), name: name, bytes: bytes, digest: "",
                                   generatedName: generated, isMedia: media))
             }

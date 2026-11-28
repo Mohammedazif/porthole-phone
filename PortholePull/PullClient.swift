@@ -336,7 +336,7 @@ final class PullClient: ObservableObject {
         let pc = computerName
         if UIApplication.shared.applicationState == .active {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.receive.show"])
-            BackgroundSend.receiving.begin(title: "Receiving from \(pc)", subtitle: name) { [weak self] byPerson in
+            BackgroundSend.receiving.begin(title: "Receiving from \(pc)", name: name) { [weak self] byPerson in
                 // The stop button cancels. If iOS gives up, Porthole keeps
                 // receiving in the background while paired.
                 if byPerson { self?.cancelReceive() }
@@ -2180,9 +2180,8 @@ final class PullClient: ObservableObject {
         if phase == .receiving || phase == .saving, transfer.bytes > 0 {
             let got = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
             let all = ByteCountFormatter.string(fromByteCount: Int64(transfer.bytes), countStyle: .file)
-            BackgroundSend.receiving.update(fraction: Double(received) / Double(transfer.bytes),
-                                            subtitle: phase == .saving ? "\(transfer.name) · Saving"
-                                                                       : "\(transfer.name) · \(got) of \(all)")
+            BackgroundSend.receiving.update(fraction: Double(received) / Double(transfer.bytes), name: transfer.name,
+                                            amount: phase == .saving ? "Saving" : "\(got) of \(all)")
         }
         let progress = ReceiveProgress(transferID: transfer.id, name: transfer.name, bytes: transfer.bytes,
                                        received: received, phase: phase)

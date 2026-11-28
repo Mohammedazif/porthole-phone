@@ -271,6 +271,12 @@ final class OutboundFileSender: ObservableObject {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let target = directory.appendingPathComponent(name)
                 if quick, let moved = try? TransferMeasure.takeOver(url, to: target) {
+                    // Counted as Porthole's own copy, as a copy made here would be.
+                    do { try batch.reserve(moved) }
+                    catch {
+                        try? FileManager.default.removeItem(at: target)
+                        throw error
+                    }
                     return Item(id: UUID(), url: target, name: name, bytes: moved, digest: "")
                 }
                 let snapshot = try TransferStaging.snapshot(url, to: target, remaining: remaining,
@@ -355,7 +361,7 @@ final class OutboundFileSender: ObservableObject {
             let first = self.files[self.batch[0]].name
             let more = self.batch.count - 1
             BackgroundSend.shared.begin(title: "Sending to \(current.name)",
-                                        subtitle: more > 0 ? "\(first) and \(more) more" : first) { [weak self] byPerson in
+                                        name: more > 0 ? "\(first) and \(more) more" : first) { [weak self] byPerson in
                 // The stop button cancels; iOS giving up only pauses.
                 if byPerson { self?.cancel() } else { self?.pauseForBackground() }
             }
@@ -599,7 +605,7 @@ final class OutboundFileSender: ObservableObject {
                     self.publish(.sending, progress: fraction, message: "")
                     let sent = ByteCountFormatter.string(fromByteCount: self.doneBytes + self.activeDone, countStyle: .file)
                     let total = ByteCountFormatter.string(fromByteCount: self.batchBytes, countStyle: .file)
-                    BackgroundSend.shared.update(fraction: fraction, subtitle: "\(file.name) · \(sent) of \(total)")
+                    BackgroundSend.shared.update(fraction: fraction, name: file.name, amount: "\(sent) of \(total)")
                 }
                 self.fill(cursor, token: token)
             }

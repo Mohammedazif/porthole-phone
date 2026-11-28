@@ -24,7 +24,10 @@ final class CompanionBackgroundAudio {
 
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
-        engine.mainMixerNode.outputVolume = 0
+        // The samples are zeros, so it's silent at full volume. At volume 0
+        // the engine may send nothing to the output, and iOS can then take
+        // Porthole for an app that isn't playing and pause it.
+        engine.mainMixerNode.outputVolume = 1
 
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
@@ -77,7 +80,17 @@ final class CompanionBackgroundAudio {
               let interruption = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch interruption {
         case .began:
-            DiagnosticLog.note("staying connected in the background: another app took the audio; iOS may pause Porthole")
+            var why = "another app took the audio"
+            if #available(iOS 14.5, *), let raw = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt,
+               let reason = AVAudioSession.InterruptionReason(rawValue: raw) {
+                switch reason {
+                case .appWasSuspended: why = "iOS suspended Porthole"
+                case .builtInMicMuted: why = "the microphone was muted"
+                case .routeDisconnected: why = "the audio route went away"
+                default: why = "another app took the audio"
+                }
+            }
+            DiagnosticLog.note("staying connected in the background: \(why); iOS may pause Porthole")
             interrupted = true
             sessionActive = false
             player.stop()

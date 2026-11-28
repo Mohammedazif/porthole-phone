@@ -9,27 +9,43 @@ import WidgetKit
 struct TransferLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TransferActivityAttributes.self) { context in
+            // Like a notification: Porthole's icon, the file, who it's with
+            // and how far it is (never cut), then the ring with Stop.
             HStack(spacing: 12) {
-                Image(systemName: context.attributes.incoming ? "arrow.down" : "arrow.up")
-                    .font(.system(size: 17, weight: .semibold))
+                Image("PortholeWidgetMark")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(8)
                     .frame(width: 38, height: 38)
-                    .background(Circle().fill(.white.opacity(0.14)))
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black))
+                    .foregroundStyle(.white)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(context.attributes.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text(context.state.detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    Text(context.state.name)
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        Text(context.attributes.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if !context.state.amount.isEmpty {
+                            Text("· \(context.state.amount)")
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 }
-                Spacer(minLength: 8)
-                StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming, size: 40)
+                Spacer(minLength: 6)
+                StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming, size: 34)
             }
-            .padding(16)
-            .activityBackgroundTint(Color.black.opacity(0.55))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .activityBackgroundTint(Color.black.opacity(0.45))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
@@ -42,14 +58,18 @@ struct TransferLiveActivityWidget: Widget {
                     StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming, size: 34)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.attributes.title).font(.headline).lineLimit(1)
+                    Text(context.state.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    Text(context.state.detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        Text(context.attributes.title).lineLimit(1).truncationMode(.tail)
+                        if !context.state.amount.isEmpty {
+                            Text("· \(context.state.amount)").lineLimit(1).fixedSize()
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.incoming ? "arrow.down" : "arrow.up")

@@ -8,8 +8,10 @@ struct TransferActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         /// 0…1 of the whole send or receive.
         var fraction: Double
-        /// The file and how far it is, for example "IMG_0042.MOV · 1.2 GB of 3 GB".
-        var detail: String
+        /// The file going now, for example "IMG_0042.MOV" or "IMG_0042.MOV and 2 more".
+        var name: String
+        /// How far it is, for example "1.2 GB of 3 GB", or "Saving".
+        var amount: String
     }
 
     /// "Sending to UNKNOWN" or "Receiving from UNKNOWN".

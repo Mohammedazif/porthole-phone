@@ -17,7 +17,8 @@ final class BackgroundSend {
     private var activity: Activity<TransferActivityAttributes>?
     private var onExpire: ((Bool) -> Void)?
     private var title = ""
-    private var detail = ""
+    private var name = ""
+    private var amount = ""
     private var fraction = 0.0
     private var active = false
     private var shownAt = Date.distantPast
@@ -37,19 +38,20 @@ final class BackgroundSend {
 
     /// From the foreground, as the person taps Send (or as a file starts
     /// arriving). `onExpire(true)` runs when the person taps Stop.
-    func begin(title: String, subtitle: String, onExpire: @escaping (Bool) -> Void) {
+    func begin(title: String, name: String, onExpire: @escaping (Bool) -> Void) {
         DispatchQueue.main.async {
             self.end(success: false)
             self.active = true
             self.onExpire = onExpire
             self.title = title
-            self.detail = subtitle
+            self.name = name
+            self.amount = ""
             self.fraction = 0
             guard ActivityAuthorizationInfo().areActivitiesEnabled else {
                 DiagnosticLog.note("progress: Live Activities are turned off for Porthole in Settings")
                 return
             }
-            let state = TransferActivityAttributes.ContentState(fraction: 0, detail: subtitle)
+            let state = TransferActivityAttributes.ContentState(fraction: 0, name: name, amount: "")
             do {
                 self.activity = try Activity.request(
                     attributes: TransferActivityAttributes(title: title, incoming: self.incoming),
@@ -62,15 +64,16 @@ final class BackgroundSend {
         }
     }
 
-    func update(fraction: Double, subtitle: String) {
+    func update(fraction: Double, name: String, amount: String) {
         DispatchQueue.main.async {
             guard self.active else { return }
             self.fraction = min(1, max(0, fraction))
-            self.detail = subtitle
+            self.name = name
+            self.amount = amount
             // About once a second: iOS limits how often it redraws one.
             guard let activity = self.activity, Date().timeIntervalSince(self.shownAt) >= 1 else { return }
             self.shownAt = Date()
-            let state = TransferActivityAttributes.ContentState(fraction: self.fraction, detail: subtitle)
+            let state = TransferActivityAttributes.ContentState(fraction: self.fraction, name: name, amount: amount)
             Task { await activity.update(ActivityContent(state: state, staleDate: nil)) }
         }
     }
@@ -87,8 +90,8 @@ final class BackgroundSend {
         onExpire = nil
         guard let activity else { return }
         self.activity = nil
-        let state = TransferActivityAttributes.ContentState(fraction: success ? 1 : fraction,
-                                                             detail: success ? "Done" : detail)
+        let state = TransferActivityAttributes.ContentState(fraction: success ? 1 : fraction, name: name,
+                                                             amount: success ? "Done" : amount)
         Task {
             await activity.end(ActivityContent(state: state, staleDate: nil),
                                dismissalPolicy: success ? .after(.now + 4) : .immediate)
