@@ -1009,10 +1009,11 @@ struct ContentView: View {
                         VStack(spacing: 4) {
                             // Every character the same width (colon included), as in the
                             // design: the time doesn't shift as it counts.
-                            Text(Duration.seconds(elapsed).formatted(.time(pattern: elapsed >= 3600
-                                ? .hourMinuteSecond : .minuteSecond)))
-                                .font(.system(size: diameter * (elapsed >= 3600 ? 0.16 : 0.21), weight: .medium,
-                                              design: .monospaced))
+                            let long = elapsed >= 3600
+                            let pattern: Duration.TimeFormatStyle.Pattern = long ? .hourMinuteSecond : .minuteSecond
+                            let size: CGFloat = diameter * (long ? 0.16 : 0.21)
+                            Text(Duration.seconds(elapsed).formatted(.time(pattern: pattern)))
+                                .font(.system(size: size, weight: .medium, design: .monospaced))
                                 .kerning(-0.5)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.6)
