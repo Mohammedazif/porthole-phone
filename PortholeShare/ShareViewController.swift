@@ -1259,9 +1259,13 @@ private final class ShareTransfer {
                 let now = DispatchTime.now()
                 if now.uptimeNanoseconds - self.lastProgressAt.uptimeNanoseconds >= 150_000_000 {
                     self.lastProgressAt = now
-                    let part = Double(item.bytes - remaining) / Double(item.bytes)
-                    let fraction = min(0.99, (Double(self.acknowledged.count) + part) / Double(self.files.count))
-                    self.updateStatus("Sending \(item.name)…", progress: fraction)
+                    // How far, in bytes: "54 MB of 4.2 GB · 1%".
+                    let total = self.files.reduce(Int64(0)) { $0 + $1.bytes }
+                    let done = self.acknowledged.reduce(Int64(0)) { $0 + self.files[$1].bytes } + item.bytes - remaining
+                    let fraction = total > 0 ? min(0.99, Double(done) / Double(total)) : 0
+                    let sent = ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
+                    let all = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                    self.updateStatus("Sending · \(sent) of \(all) · \(Int(fraction * 100))%", progress: fraction)
                 }
                 self.pump(at: cursor, left: remaining, on: link)
             }

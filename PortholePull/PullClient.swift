@@ -1938,6 +1938,9 @@ final class PullClient: ObservableObject {
                       self.matchCancellation === cancellation else { return }
                 self.matching = false
                 self.matchCancellation = nil
+                DiagnosticLog.note("drag: " + (found.asset != nil ? "one sure match" : !found.choices.isEmpty
+                    ? "\(found.choices.count) look alike" : "no match") + " (closest \(found.closest), \(found.note)" +
+                    (found.video.isEmpty ? "" : ", video \(found.video)") + (found.videoUnavailable ? ", some videos unreadable" : "") + ")")
                 if found.asset == nil, !found.choices.isEmpty {
                     self.askToSendOriginal(found.choices, to: peer)
                 } else if let asset = found.asset {

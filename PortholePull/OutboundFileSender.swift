@@ -640,8 +640,9 @@ final class OutboundFileSender: ObservableObject {
         }
         if let started = fileStartedAt {
             let seconds = max(0.001, Date().timeIntervalSince(started))
-            DiagnosticLog.note(String(format: "send: %@ sent in %.1f s (%.1f MB/s); waiting for the PC to save it",
-                                      file.name, seconds, Double(file.bytes - startOffset) / seconds / 1_000_000))
+            let where_ = BackgroundSend.appInForeground ? "Porthole open" : "in the background"
+            DiagnosticLog.note(String(format: "send: %@ sent in %.1f s (%.1f MB/s, %@); waiting for the PC to save it",
+                                      file.name, seconds, Double(file.bytes - startOffset) / seconds / 1_000_000, where_))
             fileStartedAt = nil
         }
         // The PC checks and saves the whole file before it answers.

@@ -62,6 +62,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>local.porthole.pull.send.*</string>
+		<string>local.porthole.pull.*</string>
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>

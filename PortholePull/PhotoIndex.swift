@@ -1177,6 +1177,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             var pixels = 0
             var lastProgress = 0
             var sampledNew = false
+            var timedOut = false
 
             func publish() -> Bool {
                 self.lock.lock()
@@ -1208,6 +1209,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 } else if DispatchTime.now() < decodeUntil {
                     entry = autoreleasepool { Self.sampleVideo(asset, modified: modified, current: current) }
                 } else {
+                    timedOut = true
                     continue
                 }
                 if let entry {
@@ -1227,6 +1229,24 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             guard publish() else { return }
             if diskCache, sampledNew || Set(built.map(\.localIdentifier)) != Set(cache.keys) {
                 self.saveVideoCache(built, generation: generation, movieGeneration: movieGeneration)
+            }
+            DiagnosticLog.note("photo index: \(photoCount) items; \(built.count) of \(total) videos analyzed" +
+                               (timedOut ? ", more next" : ""))
+            // Each pass reads videos for at most 90 s; the next pass goes on
+            // from there (what's done is kept) until every video is in.
+            if timedOut {
+                self.videoQueue.asyncAfter(deadline: .now() + 3) {
+                    self.lock.lock()
+                    guard self.isCurrentLocked(generation), self.videoGeneration == movieGeneration else {
+                        self.lock.unlock()
+                        return
+                    }
+                    self.videoGeneration += 1
+                    let next = self.videoGeneration
+                    self.lock.unlock()
+                    self.indexVideos(photoCount: photoCount, generation: generation, movieGeneration: next,
+                                     diskCache: diskCache)
+                }
             }
         }
     }

@@ -1,19 +1,23 @@
 import ActivityKit
+import BackgroundTasks
 import Foundation
 import UIKit
 import UserNotifications
 
 /// The progress of a file going to the PC (or, as `receiving`, coming from
-/// it) on the Lock Screen, in Notification Center and in the Dynamic Island,
-/// as a Live Activity with a Stop button. Porthole keeps running in the
-/// background while paired, so it keeps the progress current itself.
-/// iOS lets a Live Activity start only while Porthole is open.
+/// it) where the person sees it outside Porthole. First iOS's own transfer
+/// card (iOS 26): it looks like a notification, with the progress and iOS's
+/// stop button. If iOS won't give that (it checks the app's identity, which
+/// an installer can change), a Live Activity with the same content.
+/// iOS lets either start only while Porthole is open.
 final class BackgroundSend {
     static let shared = BackgroundSend(incoming: false)
     /// The same for a file arriving from the PC.
     static let receiving = BackgroundSend(incoming: true)
 
     private let incoming: Bool
+    private var task: AnyObject?
+    private var systemCard = false
     private var activity: Activity<TransferActivityAttributes>?
     private var onExpire: ((Bool) -> Void)?
     private var title = ""
@@ -21,6 +25,7 @@ final class BackgroundSend {
     private var amount = ""
     private var fraction = 0.0
     private var active = false
+    private var movedAt = Date()
     private var shownAt = Date.distantPast
     private var stopObserver: NSObjectProtocol?
 
@@ -29,7 +34,7 @@ final class BackgroundSend {
         stopObserver = NotificationCenter.default.addObserver(forName: .portholeStopTransfer, object: nil,
                                                               queue: .main) { [weak self] note in
             guard let self, (note.userInfo?["incoming"] as? Bool) == self.incoming, self.active else { return }
-            DiagnosticLog.note("progress: Stop tapped on the Lock Screen (\(self.incoming ? "receiving" : "sending"))")
+            DiagnosticLog.note("progress: Stop tapped (\(self.incoming ? "receiving" : "sending"))")
             let expire = self.onExpire
             self.end(success: false)
             expire?(true)
@@ -37,7 +42,8 @@ final class BackgroundSend {
     }
 
     /// From the foreground, as the person taps Send (or as a file starts
-    /// arriving). `onExpire(true)` runs when the person taps Stop.
+    /// arriving). `onExpire(true)` runs when the person taps Stop; false when
+    /// iOS gave up on a transfer that had stalled.
     func begin(title: String, name: String, onExpire: @escaping (Bool) -> Void) {
         DispatchQueue.main.async {
             self.end(success: false)
@@ -47,39 +53,88 @@ final class BackgroundSend {
             self.name = name
             self.amount = ""
             self.fraction = 0
-            guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-                DiagnosticLog.note("progress: Live Activities are turned off for Porthole in Settings")
+            self.movedAt = Date()
+            if self.startSystemCard() { return }
+            self.startLiveActivity()
+        }
+    }
+
+    /// iOS's own card. Its identifier starts with the app's identity as
+    /// installed (an installer may add to it), which Info.plist allows with
+    /// a wildcard.
+    private func startSystemCard() -> Bool {
+        #if compiler(>=6.2)
+        guard #available(iOS 26.0, *) else { return false }
+        let bundle = Bundle.main.bundleIdentifier ?? "local.porthole.pull"
+        let identifier = "\(bundle).transfer.\(UUID().uuidString)"
+        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { [weak self] task in
+            guard let continued = task as? BGContinuedProcessingTask, let self else {
+                task.setTaskCompleted(success: false)
                 return
             }
-            let state = TransferActivityAttributes.ContentState(fraction: 0, name: name, amount: "")
-            do {
-                self.activity = try Activity.request(
-                    attributes: TransferActivityAttributes(title: title, incoming: self.incoming),
-                    content: ActivityContent(state: state, staleDate: nil), pushType: nil)
-                self.shownAt = Date()
-                DiagnosticLog.note("progress: shown on the Lock Screen for \(title)")
-            } catch {
-                DiagnosticLog.note("progress: iOS refused the Live Activity for \(title): \(error)")
-            }
+            self.attach(continued)
+        }
+        guard registered else {
+            DiagnosticLog.note("progress: iOS didn't accept \(identifier) (not in Info.plist); using a Live Activity")
+            return false
+        }
+        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: name)
+        request.strategy = .fail
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            systemCard = true
+            DiagnosticLog.note("progress: iOS's own card for \(title)")
+            return true
+        } catch {
+            DiagnosticLog.note("progress: iOS refused its own card (\(error)); using a Live Activity")
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
+    private func startLiveActivity() {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            DiagnosticLog.note("progress: Live Activities are turned off for Porthole in Settings")
+            return
+        }
+        let state = TransferActivityAttributes.ContentState(fraction: 0, name: name, amount: "")
+        do {
+            activity = try Activity.request(attributes: TransferActivityAttributes(title: title, incoming: incoming),
+                                            content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            shownAt = Date()
+            DiagnosticLog.note("progress: Live Activity for \(title)")
+        } catch {
+            DiagnosticLog.note("progress: iOS refused the Live Activity for \(title): \(error)")
         }
     }
 
     func update(fraction: Double, name: String, amount: String) {
         DispatchQueue.main.async {
             guard self.active else { return }
-            self.fraction = min(1, max(0, fraction))
+            let next = min(1, max(0, fraction))
+            if next != self.fraction { self.movedAt = Date() }
+            self.fraction = next
             self.name = name
             self.amount = amount
-            // About once a second: iOS limits how often it redraws one.
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *), let task = self.task as? BGContinuedProcessingTask {
+                task.progress.completedUnitCount = Int64(next * 1000)
+                task.updateTitle(self.title, subtitle: amount.isEmpty ? name : "\(name) · \(amount)")
+                return
+            }
+            #endif
+            // About once a second: iOS limits how often a Live Activity redraws.
             guard let activity = self.activity, Date().timeIntervalSince(self.shownAt) >= 1 else { return }
             self.shownAt = Date()
-            let state = TransferActivityAttributes.ContentState(fraction: self.fraction, name: name, amount: amount)
+            let state = TransferActivityAttributes.ContentState(fraction: next, name: name, amount: amount)
             Task { await activity.update(ActivityContent(state: state, staleDate: nil)) }
         }
     }
 
-    /// The Live Activity is showing. Main thread.
-    var isRunning: Bool { activity != nil }
+    /// Progress is showing outside Porthole. Main thread.
+    var isRunning: Bool { systemCard || activity != nil }
 
     func finish(success: Bool) {
         DispatchQueue.main.async { self.end(success: success) }
@@ -88,6 +143,14 @@ final class BackgroundSend {
     private func end(success: Bool) {
         active = false
         onExpire = nil
+        systemCard = false
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let task = task as? BGContinuedProcessingTask {
+            if success { task.progress.completedUnitCount = task.progress.totalUnitCount }
+            task.setTaskCompleted(success: success)
+        }
+        #endif
+        task = nil
         guard let activity else { return }
         self.activity = nil
         let state = TransferActivityAttributes.ContentState(fraction: success ? 1 : fraction, name: name,
@@ -97,6 +160,36 @@ final class BackgroundSend {
                                dismissalPolicy: success ? .after(.now + 4) : .immediate)
         }
     }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private func attach(_ task: BGContinuedProcessingTask) {
+        guard active else {
+            task.setTaskCompleted(success: true) // already done
+            return
+        }
+        self.task = task
+        task.progress.totalUnitCount = 1000
+        task.progress.completedUnitCount = Int64(fraction * 1000)
+        task.updateTitle(title, subtitle: amount.isEmpty ? name : "\(name) · \(amount)")
+        task.expirationHandler = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The stop button while it's moving is a cancel; iOS ending
+                // a transfer that had stalled is not.
+                let byPerson = Date().timeIntervalSince(self.movedAt) < 15
+                DiagnosticLog.note("progress: iOS's card ended by \(byPerson ? "the stop button" : "iOS")")
+                let expire = self.onExpire
+                self.onExpire = nil
+                self.active = false
+                self.systemCard = false
+                self.task = nil
+                expire?(byPerson)
+            }
+            task.setTaskCompleted(success: false)
+        }
+    }
+    #endif
 
     static var appInForeground: Bool {
         if Thread.isMainThread { return UIApplication.shared.applicationState == .active }

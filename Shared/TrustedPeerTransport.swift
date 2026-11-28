@@ -8,9 +8,8 @@ enum TrustedPeerTransport {
 
     /// The fingerprint comes from the desktop QR or an explicit manual entry.
     /// A pinned leaf identifies this peer even on a local IP or with a self-signed cert.
-    /// While the screen is shared, files go as background traffic (47733) so
-    /// the shared screen (interactive video) and the controls keep the Wi-Fi
-    /// first.
+    /// The shared screen goes as interactive video and the controls as
+    /// responsive data, so they keep the Wi-Fi first.
     static func connection(to peer: TrustedPeer, port: NWEndpoint.Port, wifiOnly: Bool = false) -> NWConnection {
         let options = NWProtocolTLS.Options()
         let security = options.securityProtocolOptions
@@ -30,11 +29,9 @@ enum TrustedPeerTransport {
         if wifiOnly { parameters.requiredInterfaceType = .wifi }
         switch port {
         case 47733:
-            // Background only while the screen is shared: then the screen and
-            // the controls go first. Otherwise a file goes at full speed.
-            let phase = TrustedPeerStore.broadcastStatus()?.phase
-            let sharing = phase == .live || phase == .waitingForFrames || phase == .connecting
-            parameters.serviceClass = sharing ? .background : .bestEffort
+            // Files go at full speed; while the screen is shared the PC reads
+            // them more gently (it knows for sure when it's showing it).
+            parameters.serviceClass = .bestEffort
         case 47732: parameters.serviceClass = .interactiveVideo
         default: parameters.serviceClass = .responsiveData
         }
