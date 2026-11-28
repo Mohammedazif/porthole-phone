@@ -86,7 +86,6 @@ final class CompanionBackgroundAudio {
                 switch reason {
                 case .appWasSuspended: why = "iOS suspended Porthole"
                 case .builtInMicMuted: why = "the microphone was muted"
-                case .routeDisconnected: why = "the audio route went away"
                 default: why = "another app took the audio"
                 }
             }
