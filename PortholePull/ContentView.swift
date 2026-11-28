@@ -1007,8 +1007,16 @@ struct ContentView: View {
                     let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
                     PortholeLens(diameter: diameter) {
                         VStack(spacing: 4) {
-                            Text(Duration.seconds(elapsed).formatted(.time(pattern: .minuteSecond)))
-                                .font(.title.monospacedDigit())
+                            // Every character the same width (colon included), as in the
+                            // design: the time doesn't shift as it counts.
+                            Text(Duration.seconds(elapsed).formatted(.time(pattern: elapsed >= 3600
+                                ? .hourMinuteSecond : .minuteSecond)))
+                                .font(.system(size: diameter * (elapsed >= 3600 ? 0.16 : 0.21), weight: .medium,
+                                              design: .monospaced))
+                                .kerning(-0.5)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.6)
+                                .contentTransition(.numericText(countsDown: false))
                             Text("Elapsed time")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
