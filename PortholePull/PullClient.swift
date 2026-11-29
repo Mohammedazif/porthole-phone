@@ -1668,7 +1668,7 @@ final class PullClient: ObservableObject {
             self.refreshNotificationPermission(promptIfNeeded: true)
         }
         if peer.resumable { send("FILES 2\nFILES 3\nQUEUE 1\n") }
-        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\n")
+        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\n")
         let capabilities = pendingPairingCapabilities
         pendingPairingCapabilities.removeAll()
         for capability in capabilities { handle(capability) }
@@ -1845,6 +1845,10 @@ final class PullClient: ObservableObject {
                 return
             }
         }
+        if line.hasPrefix("CHECK? ") {
+            answerCheck(line, peer: peer)
+            return
+        }
         if line == "CANCEL PULL" {
             // The desktop drains and rejects any FILE2 body already in flight.
             guard !sendingOriginal, originalReceipt == nil, matching || choicePending || exporting else { return }
@@ -1892,6 +1896,29 @@ final class PullClient: ObservableObject {
         guard thumb != nil || screen != nil else { send("MISS preview-required\n"); return }
         matchOriginal(index: index, hash: hash, aspect: aspect, thumb: thumb,
                       detail: detail, screen: screen, peer: peer)
+    }
+
+    /// Connection check from the PC: "CHECK? <id> <R|S|RS>". R asks whether a file from
+    /// the PC could be saved here, S whether this iPhone can reach the PC's inbox.
+    /// Neither moves a file. Answers "CHECK <id> RECEIVE <word> SEND <word>".
+    private func answerCheck(_ line: String, peer: TrustedPeer) {
+        let parts = line.split(separator: " ").map(String.init)
+        guard parts.count == 3, parts[1].count == 16,
+              parts[1].allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }),
+              ["R", "S", "RS"].contains(parts[2]) else { return }
+        let id = parts[1], receive = parts[2].contains("R"), sendCheck = parts[2].contains("S")
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            let receiveWord = receive ? (self.fileStorage.checkReady() ? "ok" : "storage") : "skip"
+            let reply: (String) -> Void = { sendWord in
+                self.queue.async {
+                    guard self.transportPeer?.samePairing(as: peer) == true, self.greeted else { return }
+                    self.send("CHECK \(id) RECEIVE \(receiveWord) SEND \(sendWord)\n")
+                }
+            }
+            guard sendCheck else { reply("skip"); return }
+            InboxProbe.run(to: peer, id: id, completion: reply)
+        }
     }
 
     private func matchOriginal(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,

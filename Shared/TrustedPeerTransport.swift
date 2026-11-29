@@ -50,6 +50,68 @@ enum TrustedPeerTransport {
     }
 }
 
+/// Connection check: opens the PC's inbox as a send would and asks whether a
+/// file could be saved there now ("PROBE 1 <id>"). Nothing is sent or stored.
+/// Answers once with ok, folder, space, denied, unreachable or timeout.
+enum InboxProbe {
+    static func run(to peer: TrustedPeer, id: String, seconds: Double = 8,
+                    completion: @escaping (String) -> Void) {
+        let queue = DispatchQueue(label: "porthole.check.inbox")
+        let connection = TrustedPeerTransport.connection(to: peer, port: 47733)
+        var finished = false
+        var secured = false
+        func finish(_ word: String) {
+            guard !finished else { return }
+            finished = true
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            completion(word)
+        }
+        func readLine(_ received: Data) {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { data, _, done, error in
+                var buffer = received
+                if let data { buffer.append(data) }
+                if let end = buffer.firstIndex(of: 10) {
+                    switch String(decoding: buffer[..<end], as: UTF8.self) {
+                    case "READY \(id)": finish("ok")
+                    case "NOTREADY \(id) space": finish("space")
+                    case "NOTREADY \(id) folder": finish("folder")
+                    default: finish("timeout")
+                    }
+                } else if done || error != nil || buffer.count > 256 {
+                    finish("timeout")
+                } else {
+                    readLine(buffer)
+                }
+            }
+        }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                secured = true
+                TrustedPeerTransport.authenticate(connection: connection, peer: peer) { authorized in
+                    queue.async {
+                        guard !finished else { return }
+                        guard authorized else { finish("denied"); return }
+                        connection.send(content: Data("PROBE 1 \(id)\n".utf8), completion: .contentProcessed { error in
+                            queue.async {
+                                if error != nil { finish("timeout") } else if !finished { readLine(Data()) }
+                            }
+                        })
+                    }
+                }
+            case .waiting, .failed:
+                // Refused, no route, or Local Network access off: the inbox can't be reached.
+                finish(secured ? "timeout" : "unreachable")
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + seconds) { finish(secured ? "timeout" : "unreachable") }
+    }
+}
+
 /// Deletes on the PC what arrived of files the person cancelled here, so
 /// nothing continues them later. Only a PC that takes the checksum after
 /// the file (inbox 4) knows DROP; an older one keeps the part.

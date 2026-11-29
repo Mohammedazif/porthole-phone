@@ -230,6 +230,27 @@ final class ReceivedFileStorage {
         var warning: String?
     }
 
+    /// Connection check: whether a file from the PC could be saved now. A chosen
+    /// folder that's gone falls back to On My iPhone, as saving does. Nothing is created.
+    func checkReady(reserve: Int64 = 32 << 20) -> Bool {
+        func usable(_ url: URL) -> Bool {
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  FileManager.default.isWritableFile(atPath: url.path) else { return false }
+            #if os(iOS)
+            if let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage, free < reserve { return false }
+            #endif
+            return true
+        }
+        #if os(iOS) || os(macOS)
+        if let preferred = selection(),
+           (try? withFolder(preferred.bookmark, perform: { folder, _ in usable(folder) })) == true {
+            return true
+        }
+        #endif
+        return usable(defaultFolder)
+    }
+
     private struct ReceiptFailure: Error { let cause: Error }
 
     private func makeReference(_ url: URL, folderName: String = "On My iPhone › Porthole",
