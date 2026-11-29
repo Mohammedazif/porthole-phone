@@ -84,6 +84,9 @@ struct ContentView: View {
     @State private var actionError: String?
     @State private var selectedTab = 0
     @State private var soundMode = TrustedPeerStore.soundMode()
+    @State private var renamingPC: SavedPC?
+    @State private var renameDraft = ""
+    @State private var forgettingPC: SavedPC?
 
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
@@ -262,6 +265,29 @@ struct ContentView: View {
         .alert("Porthole", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
             Button("OK", role: .cancel) { actionError = nil }
         } message: { Text(actionError ?? "") }
+        .alert("Rename PC", isPresented: Binding(get: { renamingPC != nil }, set: { if !$0 { renamingPC = nil } })) {
+            TextField("Name", text: $renameDraft)
+            Button("Save") {
+                if let pc = renamingPC, !client.renamePC(pc.id, to: renameDraft) {
+                    actionError = "Use a name of up to \(SavedPCRegistry.nameLimit) characters."
+                }
+                renamingPC = nil
+            }
+            Button("Cancel", role: .cancel) { renamingPC = nil }
+        } message: {
+            Text("Leave it empty to use the PC’s own name, \(renamingPC?.computerName ?? "").")
+        }
+        .confirmationDialog(forgettingPC.map { "Forget \(client.savedPCName($0))?" } ?? "Forget PC?",
+                            isPresented: Binding(get: { forgettingPC != nil }, set: { if !$0 { forgettingPC = nil } }),
+                            titleVisibility: .visible) {
+            Button("Forget PC", role: .destructive) {
+                if let pc = forgettingPC { client.forgetPC(pc.id) }
+                forgettingPC = nil
+            }
+            Button("Cancel", role: .cancel) { forgettingPC = nil }
+        } message: {
+            Text("This iPhone stops sending files and sharing its screen with this PC. Files waiting to go there are removed. The PC is asked to forget this iPhone too.")
+        }
         .overlay {
             if openingFile != nil {
                 ProgressView("Opening file…")
@@ -630,7 +656,8 @@ struct ContentView: View {
                     }
                     .id(ConnectionJump.Target.connect)
 
-                    if let saved = client.savedPC { savedPCRow(saved) }
+                    if !client.savedPCs.isEmpty { savedPCList }
+                    else if let saved = client.savedPC { savedPCRow(saved) }
                     receiveStatus.id(ConnectionJump.Target.transfer)
                     VStack(spacing: 12) {
                         GlassCapsuleButton(title: "Scan QR code", systemImage: "qrcode.viewfinder",
@@ -652,6 +679,36 @@ struct ContentView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// Saved PCs on the Connect screen: choose one to connect to it.
+    private var savedPCList: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Saved PCs")
+                .font(.caption.weight(.medium))
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+            VStack(spacing: 0) {
+                ForEach(client.savedPCs) { pc in
+                    if pc.id != client.savedPCs.first?.id { Divider().padding(.leading, 53) }
+                    pcRow(client.savedPCName(pc), detail: pc.id == client.selectedPCID ? "\(pc.host) · Selected" : pc.host) {
+                        client.selectPC(pc.id)
+                    }
+                    .contextMenu { savedPCActions(pc) }
+                }
+            }
+            .background(cardFill, in: RoundedRectangle(cornerRadius: 22))
+        }
+    }
+
+    @ViewBuilder
+    private func savedPCActions(_ pc: SavedPC) -> some View {
+        Button("Rename", systemImage: "pencil") {
+            renameDraft = pc.alias ?? ""
+            renamingPC = pc
+        }
+        Button("Forget PC", systemImage: "trash", role: .destructive) { forgettingPC = pc }
     }
 
     private func savedPCRow(_ saved: TrustedPeer) -> some View {
@@ -690,6 +747,12 @@ struct ContentView: View {
 
     private var deviceTitle: String {
         client.computerName
+    }
+
+    private func savedPCDetail(_ pc: SavedPC) -> String {
+        let state = pc.id == client.selectedPCID && client.linked ? "Connected"
+            : pc.uploadGrant != nil ? "Ready for Share › Porthole" : "Connect once to send files from Share"
+        return "\(pc.host) · \(state)"
     }
 
     private var connected: some View {
@@ -1406,10 +1469,45 @@ struct ContentView: View {
             }
 
             Section {
+                ForEach(client.savedPCs) { pc in
+                    Button {
+                        client.selectPC(pc.id)
+                    } label: {
+                        HStack {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(client.savedPCName(pc)).foregroundStyle(.primary)
+                                    Text(savedPCDetail(pc)).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            } icon: { Image(systemName: "desktopcomputer") }
+                            Spacer()
+                            if pc.id == client.selectedPCID {
+                                Image(systemName: "checkmark").foregroundStyle(.tint)
+                                    .accessibilityLabel("Selected")
+                            }
+                        }
+                    }
+                    .swipeActions {
+                        Button("Forget PC", role: .destructive) { forgettingPC = pc }
+                        Button("Rename") {
+                            renameDraft = pc.alias ?? ""
+                            renamingPC = pc
+                        }
+                    }
+                    .contextMenu { savedPCActions(pc) }
+                }
+                Button("Add PC", systemImage: "plus") { openScanner() }
+            } header: {
+                Text("Saved PCs")
+            } footer: {
+                Text("The selected PC gets screen sharing, the clipboard and Bluetooth controls. Share › Porthole can send files to any saved PC.")
+            }
+
+            Section {
                 Button("Help and connection tips", systemImage: "questionmark.circle") {
                     actionError = "Open Porthole on your PC and connect both devices to the same Wi-Fi."
                 }
-                if client.savedPC != nil {
+                if client.savedPCs.isEmpty, client.savedPC != nil {
                     Button("Forget \(deviceTitle)", role: .destructive) { client.forgetPC() }
                 }
             } footer: {

@@ -34,6 +34,7 @@ swiftc -swift-version 5 \
 swiftc -swift-version 5 \
     "$task_root/Shared/PortholeAppGroup.swift" \
     "$task_root/Shared/TrustedPeer.swift" \
+    "$task_root/Shared/SavedPCs.swift" \
     "$task_root/Shared/SavedPCConnection.swift" \
     "$task_root/Shared/OutboundTransferJournal.swift" \
     "$task_root/Shared/TransferSource.swift" \
@@ -44,6 +45,14 @@ swiftc -swift-version 5 \
     "$task_root/Tests/TrustedTransport/main.swift" \
     -o "$test_dir/trusted-transport-tests"
 "$test_dir/trusted-transport-tests"
+
+swiftc -swift-version 5 \
+    "$task_root/Shared/PortholeAppGroup.swift" \
+    "$task_root/Shared/TrustedPeer.swift" \
+    "$task_root/Shared/SavedPCs.swift" \
+    "$task_root/Tests/SavedPCs/main.swift" \
+    -o "$test_dir/saved-pcs-tests"
+"$test_dir/saved-pcs-tests"
 
 swiftc -swift-version 5 \
     "$task_root/Shared/PortholeAppGroup.swift" \

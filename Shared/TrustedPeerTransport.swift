@@ -112,6 +112,37 @@ enum InboxProbe {
     }
 }
 
+/// Forget PC: asks that PC, with its upload grant, to forget this iPhone too
+/// ("REVOKE 1"). Best effort: a PC that is off or older keeps its pairing until
+/// it is forgotten there, and the grant is already deleted here.
+enum PairingRevocation {
+    static func send(to destination: TrustedPeer) {
+        guard destination.channelTicket.map(TrustedPeer.isChannelTicket) == true else { return }
+        let queue = DispatchQueue(label: "porthole.revoke")
+        let connection = TrustedPeerTransport.connection(to: destination, port: 47733)
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                TrustedPeerTransport.authenticate(connection: connection, peer: destination) { authorized in
+                    guard authorized else { connection.cancel(); return }
+                    connection.send(content: Data("REVOKE 1\n".utf8), completion: .contentProcessed { _ in
+                        // "REVOKED", or "NO" from a PC that keeps it.
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 32) { _, _, _, _ in
+                            connection.cancel()
+                        }
+                    })
+                }
+            case .waiting, .failed:
+                connection.cancel()
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 10) { connection.cancel() }
+    }
+}
+
 /// Deletes on the PC what arrived of files the person cancelled here, so
 /// nothing continues them later. Only a PC that takes the checksum after
 /// the file (inbox 4) knows DROP; an older one keeps the part.

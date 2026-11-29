@@ -246,6 +246,18 @@ final class PullClient: ObservableObject {
     @Published private(set) var fileSendPeer: TrustedPeer?
     @Published private(set) var broadcastStatus: TrustedBroadcastStatus?
     @Published private(set) var sharedPairingReady = false
+    /// Saved PCs, in the order they were added, and the selected one's ID.
+    @Published private(set) var savedPCs: [SavedPC] = []
+    @Published private(set) var selectedPCID: String?
+    private var savedPCRegistry = SavedPCRegistry()
+    /// False while the list couldn't be written; the next change tries again.
+    private var savedPCsPersisted = true
+    private static let localSavedPCs = SavedPCStore(directory: FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("PortholePairing", isDirectory: true))
+    /// In the App Group, so Share › Porthole lists the same PCs. Without it the list
+    /// stays in the app, and Share offers only the selected PC as before.
+    private var savedPCStore: SavedPCStore { SavedPCStore.shared() ?? Self.localSavedPCs }
     private let savedPeerKey = "porthole.secure-peer"
     private let lineLimit = 24 * 1024
     private var reconnectAttempt = 0
@@ -326,6 +338,108 @@ final class PullClient: ObservableObject {
                                                                 object: nil, queue: .main) { [weak self] _ in
             guard let self, let receive = self.receiveProgress, receive.phase == .receiving else { return }
             self.showReceiveProgress(name: receive.name)
+        }
+        loadSavedPCs()
+    }
+
+    // MARK: Saved PCs
+
+    /// First launch after the update builds the list from the single saved PC, keeping
+    /// its Keychain account, its selection and its pending files.
+    private func loadSavedPCs() {
+        let loaded = savedPCStore.load { (self.savedPeer(), TrustedPeerStore.fileShareAuthorization()) }
+        savedPCRegistry = loaded.registry
+        savedPCsPersisted = loaded.persisted
+        if let saved = savedPeer() {
+            var changed = false
+            if savedPCRegistry.pc(matching: saved) == nil {
+                let migrated = SavedPCRegistry.migrated(from: saved, fileShare: TrustedPeerStore.fileShareAuthorization())
+                if let pc = migrated.pcs.first, savedPCRegistry.pcs.count < SavedPCRegistry.limit {
+                    savedPCRegistry.pcs.append(pc)
+                    changed = true
+                }
+            }
+            if savedPCRegistry.selected == nil, let pc = savedPCRegistry.pc(matching: saved) {
+                _ = savedPCRegistry.select(pc.id)
+                changed = true
+            }
+            if changed || !savedPCsPersisted { savedPCsPersisted = savedPCStore.save(savedPCRegistry) }
+        }
+        publishSavedPCs()
+    }
+
+    private func publishSavedPCs() {
+        savedPCs = savedPCRegistry.pcs
+        selectedPCID = savedPCRegistry.selected
+    }
+
+    /// Main thread.
+    private func changeSavedPCs(_ change: (inout SavedPCRegistry) -> Void) {
+        change(&savedPCRegistry)
+        savedPCsPersisted = savedPCStore.save(savedPCRegistry)
+        publishSavedPCs()
+    }
+
+    func savedPCName(_ pc: SavedPC) -> String { savedPCRegistry.displayName(of: pc) }
+
+    /// Makes a saved PC the one for screen sharing, clipboard and Bluetooth
+    /// verification, and connects to it. Files to other PCs are unaffected.
+    func selectPC(_ id: String) {
+        guard let pc = savedPCRegistry.pc(id) else { return }
+        let identity = pc.peer
+        if let current = requestedPeer ?? savedPeer(), current.samePairing(as: identity) {
+            changeSavedPCs { _ = $0.select(id) }
+            if !linked { connectSavedPC() }
+            return
+        }
+        guard let data = try? JSONEncoder().encode(identity),
+              PairingCredential.load(identity.credentialProfile) != nil,
+              PairingCredential.save(String(decoding: data, as: UTF8.self), for: savedPeerKey) else {
+            status = "Pair \(pc.name) again with its secure QR code."
+            return
+        }
+        UserDefaults.standard.set(data, forKey: savedPeerKey)
+        // The PC connected now loses this iPhone's screen, clipboard and controls.
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        connecting = false
+        setDisconnected()
+        TrustedPeerStore.clear()
+        broadcastStatus = nil
+        queue.async { self.resetTransport() }
+        changeSavedPCs { _ = $0.select(id) }
+        requestedPeer = identity
+        address = identity.host
+        reconnectAttempt = 0
+        connectCurrentPeer()
+    }
+
+    func renamePC(_ id: String, to name: String) -> Bool {
+        guard savedPCRegistry.pc(id) != nil else { return false }
+        var renamed = false
+        changeSavedPCs { renamed = $0.rename(id, to: name) }
+        if renamed, id == savedPCRegistry.selected, linked, let pc = savedPCRegistry.pc(id) { deviceName = pc.name }
+        return renamed
+    }
+
+    /// Forgets one saved PC: its pairing, Keychain credential, upload grant and
+    /// pending files here. The PC is asked to forget this iPhone too.
+    func forgetPC(_ id: String) {
+        guard let pc = savedPCRegistry.pc(id) else { return }
+        let identity = pc.peer
+        if let destination = pc.uploadDestination ?? TrustedPeerStore.load().flatMap({ current in
+            current.samePairing(as: identity) ? TrustedPeerStore.fileSharePeer(matching: current) : nil
+        }) {
+            PairingRevocation.send(to: destination)
+        }
+        let active = [requestedPeer, savedPeer()].compactMap { $0 }.contains { $0.samePairing(as: identity) }
+        changeSavedPCs { _ = $0.forget(id) }
+        if active {
+            forgetActivePC()
+        } else {
+            fileQueue.async { Self.discardPendingSends(for: identity) }
+            PairingCredential.remove(identity.credentialProfile)
+            PendingPairing.clear(for: identity)
         }
     }
 
@@ -1095,7 +1209,16 @@ final class PullClient: ObservableObject {
         }
     }
 
+    /// Forget PC for the selected PC.
     func forgetPC() {
+        if let saved = requestedPeer ?? savedPeer(), let pc = savedPCRegistry.pc(matching: saved) {
+            forgetPC(pc.id)
+        } else {
+            forgetActivePC()
+        }
+    }
+
+    private func forgetActivePC() {
         var forgotten = Set<String>()
         for peer in [requestedPeer, savedPeer(), PendingPairing.load()?.peer].compactMap({ $0 })
             where forgotten.insert(peer.credentialProfile).inserted {
@@ -1648,19 +1771,28 @@ final class PullClient: ObservableObject {
             }
             UserDefaults.standard.set(data, forKey: self.savedPeerKey)
             PendingPairing.clear(for: peer)
-            if let previous, !previous.samePairing(as: peer) {
+            // Saved PCs keep their pairing when this iPhone pairs with another PC;
+            // only an unsaved earlier one is cleaned up.
+            if let previous, !previous.samePairing(as: peer), self.savedPCRegistry.pc(matching: previous) == nil {
                 self.fileQueue.async { Self.discardPendingSends(for: previous) }
                 PairingCredential.remove(previous.credentialProfile)
                 PendingPairing.clear(for: previous)
+            }
+            var saved = false
+            self.changeSavedPCs { registry in
+                saved = registry.remember(peer)
+                if saved { _ = registry.select(peer.credentialProfile) }
             }
             self.reconnectAttempt = 0
             self.requestedPeer = peer
             self.connecting = false
             self.fileSendPeer = peer
-            self.deviceName = peer.name
+            let shownName = self.savedPCRegistry.pc(matching: peer)?.name ?? peer.name
+            self.deviceName = shownName
             self.address = peer.host
             self.linked = true
-            self.status = "Connected securely to \(peer.name)."
+            self.status = "Connected securely to \(shownName)."
+            if !saved { self.status += " Saved PCs is full: forget a PC to keep this one in the list." }
             self.updateBackgroundConnection()
             self.publishSharedPeer(peer)
             self.publishWidgetPairing()
@@ -1709,6 +1841,11 @@ final class PullClient: ObservableObject {
             DispatchQueue.main.async {
                 guard self.fileSendPeer?.id == peer.id else { return }
                 TrustedPeerStore.saveFileShareTicket(ticket, for: peer)
+                // This PC's upload grant: Share › Porthole can send here while
+                // another PC is selected.
+                if self.savedPCRegistry.pc(matching: peer)?.uploadGrant != ticket {
+                    self.changeSavedPCs { _ = $0.setUploadGrant(ticket, for: peer) }
+                }
             }
             return
         }
@@ -1729,6 +1866,10 @@ final class PullClient: ObservableObject {
                 guard self.fileSendPeer?.id == capable.id else { return }
                 self.fileSendPeer = capable
                 self.publishSharedPeer(capable)
+                if let version = capable.inboxVersion,
+                   (self.savedPCRegistry.pc(matching: capable)?.inboxVersion ?? 0) < version {
+                    self.changeSavedPCs { _ = $0.setInboxVersion(version, for: capable) }
+                }
             }
             return
         }

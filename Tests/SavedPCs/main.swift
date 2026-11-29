@@ -1,0 +1,107 @@
+import Foundation
+
+func require(_ condition: Bool, _ message: String) {
+    guard condition else {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+        exit(1)
+    }
+}
+
+let pinA = String(repeating: "a1", count: 32), pinB = String(repeating: "b2", count: 32)
+let grant = String(repeating: "c3", count: 32)
+let home = TrustedPeer(host: "192.168.1.20", name: "HOME-PC", fingerprint: pinA, id: UUID(), pairingID: UUID())
+let work = TrustedPeer(host: "10.0.0.8", name: "HOME-PC", fingerprint: pinB, id: UUID(), pairingID: UUID())
+
+// Remember, select, rename, and names that collide.
+var registry = SavedPCRegistry()
+require(registry.remember(home) && registry.remember(work), "Save two verified PCs")
+require(registry.pcs.count == 2 && registry.selectedPC == nil, "Saving does not select")
+let homeID = home.credentialProfile, workID = work.credentialProfile
+require(registry.pc(homeID)?.id == homeID && registry.pc(matching: work)?.id == workID,
+        "A saved PC is keyed like its Keychain account")
+require(registry.displayName(of: registry.pcs[0]) == "HOME-PC (192.168.1.20)",
+        "Two PCs with one name are told apart by address")
+require(registry.rename(workID, to: "  Work  ") && registry.pc(workID)?.name == "Work",
+        "Rename trims and shows the new name")
+require(registry.displayName(of: registry.pc(homeID)!) == "HOME-PC", "Renamed, the names no longer collide")
+require(!registry.rename(workID, to: String(repeating: "x", count: 41)) && !registry.rename(workID, to: "a\nb"),
+        "A name is one short line")
+require(registry.rename(workID, to: "") && registry.pc(workID)?.name == "HOME-PC", "An empty name restores the PC's own")
+require(registry.select(workID) && registry.selectedPC?.id == workID && !registry.select("missing"),
+        "Select a saved PC only")
+
+// A verified reconnection updates the address and keeps the person's name.
+_ = registry.rename(homeID, to: "Home")
+var moved = home.reached(at: "192.168.1.77")
+moved.inboxVersion = 4
+require(registry.remember(moved) && registry.pcs.count == 2, "Reconnecting doesn't add a second entry")
+require(registry.pc(homeID)?.host == "192.168.1.77" && registry.pc(homeID)?.name == "Home" &&
+        registry.pc(homeID)?.inboxVersion == 4, "The new verified address and capability are saved")
+
+// A different certificate at the same pairing ID is a different PC.
+let replaced = TrustedPeer(host: home.host, name: home.name, fingerprint: pinB, id: UUID(), pairingID: home.stableID)
+require(registry.pc(matching: replaced) == nil, "A changed certificate never matches a saved PC")
+
+// Upload grants: files only, bound to their own PC.
+require(registry.pc(homeID)?.uploadDestination == nil, "No grant, no Share destination")
+require(registry.setUploadGrant(grant, for: home) && !registry.setUploadGrant("short", for: home) &&
+        !registry.setUploadGrant(grant, for: replaced), "A grant is stored only for its own PC")
+let destination = registry.pc(homeID)?.uploadDestination
+require(destination?.channelTicket == grant && destination?.fingerprint == pinA &&
+        destination?.stableID == home.stableID && destination?.host == "192.168.1.77",
+        "Share sends to the saved PC with its grant and pin")
+require(registry.pc(homeID)?.peer.channelTicket == nil, "The reconnect identity carries no ticket")
+
+// Forget: the PC, its grant and the selection go.
+require(registry.forget(workID)?.id == workID && registry.selected == nil && registry.forget(workID) == nil,
+        "Forgetting the selected PC leaves none selected")
+require(registry.pc(homeID)?.uploadGrant == grant, "Other PCs keep their grants")
+
+// The list has a limit; an existing PC can always reconnect.
+var full = SavedPCRegistry()
+for index in 0..<SavedPCRegistry.limit {
+    let pin = String(repeating: "0", count: 62) + String(format: "%02d", index)
+    require(full.remember(TrustedPeer(host: "10.0.0.\(index)", name: "PC \(index)", fingerprint: pin, id: UUID(),
+                                      pairingID: UUID())), "Save up to the limit")
+}
+let known = TrustedPeer(host: "10.0.0.99", name: "PC 0", fingerprint: full.pcs[0].fingerprint, id: UUID(),
+                        pairingID: full.pcs[0].pairingID)
+let refused = full.remember(work)
+let accepted = full.remember(known)
+require(!refused && accepted && full.pcs[0].host == "10.0.0.99", "A full list refuses a new PC, not a known one")
+
+// Migration from the single saved PC of earlier versions.
+let legacy = home.newSession(host: "192.168.1.20")
+let authorization = PairedChannelAuthorization(peer: legacy, ticket: grant)
+let migrated = SavedPCRegistry.migrated(from: legacy, fileShare: authorization)
+require(migrated.pcs.count == 1 && migrated.selected == homeID && migrated.pcs[0].id == homeID,
+        "The earlier PC stays selected under the same Keychain account")
+require(migrated.pcs[0].uploadGrant == grant && migrated.pcs[0].lastVerified == nil, "Its Share authorization moves with it")
+let stranger = TrustedPeer(host: "10.1.1.1", name: "Other", fingerprint: pinB, id: UUID(), pairingID: UUID())
+require(SavedPCRegistry.migrated(from: legacy, fileShare: PairedChannelAuthorization(peer: stranger, ticket: grant))
+            .pcs[0].uploadGrant == nil, "Another PC's authorization is not carried over")
+require(SavedPCRegistry.migrated(from: nil, fileShare: nil).pcs.isEmpty, "Nothing to migrate")
+
+// The store: migrate once, atomically; a damaged or newer file isn't overwritten.
+let root = FileManager.default.temporaryDirectory.appendingPathComponent("porthole-pcs-\(UUID().uuidString)")
+defer { try? FileManager.default.removeItem(at: root) }
+let store = SavedPCStore(directory: root)
+var legacyReads = 0
+let first = store.load { legacyReads += 1; return (legacy, authorization) }
+require(first.persisted && first.registry.selected == homeID && legacyReads == 1, "First launch migrates and saves")
+let second = store.load { legacyReads += 1; return (nil, nil) }
+require(second.registry == first.registry && legacyReads == 1, "Later launches read the saved list")
+require(store.update { _ = $0.rename(homeID, to: "Home") }?.pc(homeID)?.name == "Home" && store.read()?.pc(homeID)?.name == "Home",
+        "Changes are saved")
+let file = root.appendingPathComponent("pcs.json")
+try! Data("{not json".utf8).write(to: file)
+let damaged = store.load { (legacy, authorization) }
+require(!damaged.persisted && damaged.registry.selected == homeID && store.update({ _ in }) == nil &&
+        (try? Data(contentsOf: file)) == Data("{not json".utf8), "A damaged list is kept, not overwritten")
+var newer = SavedPCRegistry()
+newer.version = SavedPCRegistry.currentVersion + 1
+try! JSONEncoder().encode(newer).write(to: file)
+require(store.read() == nil && store.update({ _ in }) == nil, "A newer list is left for the newer version")
+try! FileManager.default.removeItem(at: file)
+require(store.read() == nil, "No list yet")
+print("Saved PCs: remember, rename, select, grants, forget, limit, migration and storage passed")

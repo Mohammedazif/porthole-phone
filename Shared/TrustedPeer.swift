@@ -171,6 +171,9 @@ enum TrustedPeerStore {
         write(authorization, "file-share.json")
     }
 
+    /// The selected PC's Share authorization as earlier versions saved it.
+    static func fileShareAuthorization() -> PairedChannelAuthorization? { read("file-share.json") }
+
     static func fileSharePeer(matching reviewed: TrustedPeer) -> TrustedPeer? {
         guard let current = load(), current.samePairing(as: reviewed) else { return nil }
         let authorization: PairedChannelAuthorization? = read("file-share.json")

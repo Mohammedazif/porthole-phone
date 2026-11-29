@@ -88,6 +88,16 @@ final class ShareViewController: UIViewController {
     private var finished = false
     private var closing = false
     private var started = false
+    /// Saved PCs this sheet can send to, and the one chosen. Changing it starts a
+    /// new review for that PC; a batch stays bound to the PC it was reviewed for.
+    private var destinations: [SavedPC] = []
+    private var chosen: SavedPC?
+    private let destinationButton = UIButton(type: .system)
+    private var reviewedCount = 0
+    /// The review whose callbacks count; one for an earlier PC is ignored.
+    private var reviewToken = UUID()
+    /// Once a send starts, its files stay bound to that PC (retry goes there too).
+    private var sendAttempted = false
 
     // Porthole's own card over the sharing app: it opens at half height, drags
     // up to full height, and drags down (or a tap outside) to cancel.
@@ -278,7 +288,16 @@ final class ShareViewController: UIViewController {
         let names = UIStackView(arrangedSubviews: [destinationLabel, statusLine])
         names.axis = .vertical
         names.spacing = 2
-        let pcRow = UIStackView(arrangedSubviews: [icon, names])
+        var chooser = UIButton.Configuration.plain()
+        chooser.image = UIImage(systemName: "chevron.up.chevron.down",
+                                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        chooser.baseForegroundColor = .secondaryLabel
+        destinationButton.configuration = chooser
+        destinationButton.showsMenuAsPrimaryAction = true
+        destinationButton.accessibilityLabel = "Choose PC"
+        destinationButton.isHidden = true
+        destinationButton.setContentHuggingPriority(.required, for: .horizontal)
+        let pcRow = UIStackView(arrangedSubviews: [icon, names, destinationButton])
         pcRow.alignment = .center
         pcRow.spacing = 12
         pcRow.layoutMargins = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
@@ -392,35 +411,81 @@ final class ShareViewController: UIViewController {
             configureButton("Done", enabled: true)
             return
         }
-        guard let peer = TrustedPeerStore.load() else {
-            status.text = "Pair a PC in Porthole first."
+        destinations = TrustedPeerStore.shareDestinations()
+        guard let first = destinations.first else {
+            status.text = TrustedPeerStore.load() == nil ? "Pair a PC in Porthole first."
+                : "Open Porthole once to finish setting up Share for this PC."
             finished = true
             configureButton("Done", enabled: true)
             return
         }
-        destinationLabel.text = peer.name
-        if let name = TrustedPeer.computerName(peer.name) { titleLabel.text = "Send to \(name)" }
-        guard TrustedPeerStore.fileSharePeer(matching: peer) != nil else {
-            status.text = "Open Porthole once to finish setting up Share for this PC."
-            finished = true
-            configureButton("Done", enabled: true)
-            return
-        }
-        status.text = "Preparing selected files for this PC…"
-        let transfer = ShareTransfer(peer: peer, onFiles: { [weak self] in self?.presentFiles($0) },
-                                     onStatus: { [weak self] in self?.updateStatus($0, progress: $1, announce: $2) },
+        review(for: first)
+    }
+
+    private func destinationName(_ pc: SavedPC) -> String {
+        let same = destinations.filter { $0.name.localizedCaseInsensitiveCompare(pc.name) == .orderedSame }
+        return same.count > 1 ? "\(pc.name) (\(pc.host))" : pc.name
+    }
+
+    /// The menu of saved PCs, shown when there is more than one.
+    private func updateDestinationMenu() {
+        destinationButton.isHidden = destinations.count < 2
+        destinationButton.isEnabled = !sendAttempted && !sendingNow && !finished && !handingOff
+        destinationButton.menu = UIMenu(title: "Send to", children: destinations.map { pc in
+            UIAction(title: destinationName(pc), subtitle: pc.host,
+                     state: pc.id == chosen?.id ? .on : .off) { [weak self] _ in self?.changeDestination(to: pc) }
+        })
+    }
+
+    /// Another PC: the files are reviewed again, as a new send to that PC.
+    private func changeDestination(to pc: SavedPC) {
+        guard pc.id != chosen?.id, !sendAttempted, !sendingNow, !finished, !handingOff, !closing else { return }
+        transfer?.discard()
+        transfer = nil
+        fileStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        marks = []
+        readyToSend = false
+        notice.isHidden = true
+        bar.isHidden = true
+        statusDot.isHidden = true
+        configureButton("Send", enabled: false)
+        review(for: pc)
+    }
+
+    private func review(for pc: SavedPC) {
+        chosen = pc
+        let name = destinationName(pc)
+        destinationLabel.text = name
+        titleLabel.text = "Send to \(name)"
+        updateDestinationMenu()
+        status.text = "Preparing selected files for \(name)…"
+        let token = UUID()
+        reviewToken = token
+        let transfer = ShareTransfer(peer: pc.peer, onFiles: { [weak self] files in
+                                         guard let self, self.reviewToken == token else { return }
+                                         self.presentFiles(files)
+                                     },
+                                     onStatus: { [weak self] text, progress, announce in
+                                         guard let self, self.reviewToken == token else { return }
+                                         self.updateStatus(text, progress: progress, announce: announce)
+                                     },
                                      onSaved: { [weak self] index in
-                                         guard let self, !self.closing, self.marks.indices.contains(index) else { return }
+                                         guard let self, self.reviewToken == token, !self.closing,
+                                               self.marks.indices.contains(index) else { return }
                                          self.marks[index].isHidden = false
                                      }, onAction: { [weak self] title, retry in
-                                         guard let self, !self.closing else { return }
+                                         guard let self, self.reviewToken == token, !self.closing else { return }
                                          self.sendingNow = false
                                          self.readyToSend = retry
                                          self.finished = !retry
                                          self.statusDot.isHidden = title != "Done"
                                          self.configureButton(title, enabled: true)
+                                         self.updateDestinationMenu()
                                      })
-        transfer.onHandoff = { [weak self] in self?.presentHandoff($0) }
+        transfer.onHandoff = { [weak self] handoffs in
+            guard let self, self.reviewToken == token else { return }
+            self.presentHandoff(handoffs)
+        }
         self.transfer = transfer
         let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
         transfer.prepare(providers)
@@ -476,7 +541,9 @@ final class ShareViewController: UIViewController {
         guard readyToSend else { return }
         readyToSend = false
         sendingNow = true
+        sendAttempted = true
         configureButton("Cancel sending", enabled: true, secondary: true)
+        updateDestinationMenu()
         transfer?.send()
     }
 
@@ -540,11 +607,12 @@ final class ShareViewController: UIViewController {
                 fileStack.addArrangedSubview(inset)
             }
         }
-        status.text = "Paired PC"
-        readyToSend = true
         let total = ByteCountFormatter.string(fromByteCount: items.reduce(0) { $0 + $1.bytes }, countStyle: .file)
-        configureButton(items.count == 1 ? "Send 1 file · \(total)" : "Send \(items.count) files · \(total)",
-                        enabled: true)
+        status.text = items.count == 1 ? "1 file · \(total)" : "\(items.count) files · \(total)"
+        readyToSend = true
+        reviewedCount = items.count
+        configureButton("Send to \(chosen.map { destinationName($0) } ?? "PC")", enabled: true)
+        updateDestinationMenu()
     }
 
     /// iOS's thumbnail for the item, over Porthole's file-type tile until
@@ -747,16 +815,10 @@ private final class ShareTransfer {
                 self.fail(TransferStaging.Failure.desktopFileLimit.localizedDescription, retry: false)
                 return
             }
-            guard let current = TrustedPeerStore.load() else {
-                self.fail("Reconnect to the reviewed PC in Porthole and retry.")
-                return
-            }
-            guard current.samePairing(as: self.peer) else {
-                self.fail("The paired PC changed. Close Share and review the new destination.", retry: false)
-                return
-            }
-            guard let destination = TrustedPeerStore.fileSharePeer(matching: current) else {
-                self.fail("Open Porthole to finish setting up Share for this PC.")
+            // The PC these files were reviewed for, with the same pinned certificate.
+            guard let destination = TrustedPeerStore.uploadDestination(matching: self.peer) else {
+                self.fail("\(self.peer.name) is no longer a saved PC on this iPhone. Close Share and choose another PC.",
+                          retry: false)
                 return
             }
             let version = self.protocolVersion ?? destination.receiveVersion
@@ -774,6 +836,16 @@ private final class ShareTransfer {
             self.manifest = manifest
             self.protocolVersion = version
             self.connect(to: destination, version: version)
+        }
+    }
+
+    /// Another PC was chosen before sending: this review and its prepared copies go.
+    func discard() {
+        preparation.cancel()
+        queue.async {
+            try? self.journalBatch?.discard()
+            self.journalBatch = nil
+            self.stop()
         }
     }
 
@@ -1143,11 +1215,11 @@ private final class ShareTransfer {
             self.queue.async {
                 guard self.connection === link else { return }
                 guard authorized else {
-                    self.fail("The PC rejected this pairing. Check that this iPhone is selected in Porthole on the PC.")
+                    self.fail("\(peer.name) didn’t accept this iPhone. Open Porthole on both devices and try again.")
                     return
                 }
-                guard TrustedPeerStore.load()?.samePairing(as: peer) == true else {
-                    self.fail("The paired PC changed before the transfer started.", retry: false)
+                guard TrustedPeerStore.uploadDestination(matching: peer) != nil else {
+                    self.fail("\(peer.name) was forgotten on this iPhone before the transfer started.", retry: false)
                     return
                 }
                 self.write(Data("PSHR \(version) \(self.batch.count)\n".utf8), on: link) {
@@ -1159,8 +1231,8 @@ private final class ShareTransfer {
 
     private func sendFile(at cursor: Int, on link: NWConnection) {
         guard connection === link else { return }
-        guard TrustedPeerStore.load()?.samePairing(as: peer) == true else {
-            fail("The paired PC changed. Review the new destination before sending.", retry: false)
+        guard TrustedPeerStore.uploadDestination(matching: peer) != nil else {
+            fail("\(peer.name) was forgotten on this iPhone. Choose another PC to send the rest.", retry: false)
             return
         }
         guard cursor < batch.count else {
@@ -1366,8 +1438,8 @@ private final class ShareTransfer {
         queue.async {
             guard !self.stopped else { return }
             let unsent = self.files.indices.filter { !self.acknowledged.contains($0) }.map { self.files[$0].id }
-            if (TrustedPeerStore.load()?.receiveVersion ?? 0) >= 4,
-               let destination = TrustedPeerStore.fileSharePeer(matching: self.peer) {
+            if let destination = TrustedPeerStore.uploadDestination(matching: self.peer),
+               (self.protocolVersion ?? destination.receiveVersion) >= 4 {
                 TransferDrop.send(unsent, to: destination)
             }
             try? self.journalBatch?.discard()
