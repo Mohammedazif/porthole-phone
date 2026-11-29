@@ -667,6 +667,7 @@ final class PullClient: ObservableObject {
                     for receipt in try journal.pending() { try journal.remove(receipt.id) }
                 }
                 try self.historyStore.clear()
+                ActivityThumbs.remove(self.historyRecords.map(\.id))
                 self.historyRecords = []
                 self.historyLoaded = true
                 self.publishHistory()
@@ -682,6 +683,7 @@ final class PullClient: ObservableObject {
             let kept = self.historyRecords.filter { !ids.contains($0.id) }
             do {
                 self.historyRecords = try self.historyStore.save(kept)
+                ActivityThumbs.remove(Array(ids))
                 self.publishHistory()
             } catch { self.reportHistory("Unable to update activity history.") }
         }
@@ -766,6 +768,7 @@ final class PullClient: ObservableObject {
             }
             let kept = ActivityHistoryStore.retained(historyAllowsClipboard ? historyRecords : historyRecords.filter(\.isFile))
             historyRecords = force || kept != historyRecords ? try historyStore.save(kept) : kept
+            ActivityThumbs.prune(keeping: Set(historyRecords.map(\.id)))
             publishHistory()
         } catch { reportHistory("Saved activity could not be updated. Existing received files are unchanged.") }
     }
@@ -2532,6 +2535,9 @@ final class PullClient: ObservableObject {
         let reference = saved.reference
         DispatchQueue.main.async {
             self.arrival = Arrival(name: reference.name, file: saved.localURL, reference: reference, warning: saved.warning)
+            if let local = saved.localURL {
+                Task.detached(priority: .utility) { await ActivityThumbs.capture(id: reference.id, fileAt: local) }
+            }
             self.rememberReceivedFiles()
             self.status = saved.warning ?? "\(reference.name) received"
             if let warning = saved.warning { self.storageMessage = warning }

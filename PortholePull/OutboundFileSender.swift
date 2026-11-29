@@ -535,6 +535,8 @@ final class OutboundFileSender: ObservableObject {
             try journalBatch.record(ShareReceipt(id: file.id, date: Date(), peerName: manifest.destination.name,
                                             name: file.name, bytes: file.bytes,
                                             pairingID: manifest.destination.stableID))
+            let sent = (id: file.id, source: file.source, url: file.url)
+            Task.detached(priority: .utility) { await ActivityThumbs.captureSent(id: sent.id, source: sent.source, url: sent.url) }
             manifest.files[index].sent = true
             try journalBatch.save(manifest)
         } catch {

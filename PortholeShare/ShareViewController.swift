@@ -1285,6 +1285,9 @@ private final class ShareTransfer {
             try journal.record(ShareReceipt(id: item.id, date: Date(), peerName: manifest.destination.name,
                                             name: item.name, bytes: item.bytes,
                                             pairingID: manifest.destination.stableID))
+            // The picture for this row in Porthole's Activity, taken while the file is at hand.
+            let sent = (id: item.id, url: item.url, source: item.source == .staged ? nil : item.source)
+            Task.detached(priority: .utility) { await ActivityThumbs.capture(id: sent.id, fileAt: sent.url, source: sent.source) }
             manifest.files[index].sent = true
             try batch.save(manifest)
         } catch {

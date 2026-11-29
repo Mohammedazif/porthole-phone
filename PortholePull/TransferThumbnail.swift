@@ -122,3 +122,27 @@ struct TransferThumbnailView: View {
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
     }
 }
+
+extension ActivityThumbs {
+    /// A sent item's picture and length, taken from where it was sent: the
+    /// Photo Library, the original in Files, or Porthole's own copy.
+    static func captureSent(id: UUID, source: TransferSource, url: URL) async {
+        switch source {
+        case .photo:
+            let image = await TransferThumbnail.image(for: source, url: url, side: side)
+            store(image, meta: Meta(duration: TransferThumbnail.duration(for: source), source: source), for: id)
+        case .file(let bookmark):
+            var stale = false
+            guard let original = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil,
+                                          bookmarkDataIsStale: &stale) else {
+                store(nil, meta: Meta(source: source), for: id)
+                return
+            }
+            let scoped = original.startAccessingSecurityScopedResource()
+            defer { if scoped { original.stopAccessingSecurityScopedResource() } }
+            await capture(id: id, fileAt: original, source: source)
+        case .staged:
+            await capture(id: id, fileAt: url)
+        }
+    }
+}

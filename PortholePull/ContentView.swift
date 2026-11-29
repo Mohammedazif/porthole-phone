@@ -324,6 +324,14 @@ struct ContentView: View {
             choiceSheet(peer: peer, ids: ids)
         case .received(let item):
             ReceivedFileSheet(item: item, client: client)
+        case .sent(let original):
+            if let player = original.player {
+                SentVideoPreview(original: original, player: player)
+            } else if let url = original.url {
+                QuickLookFile(url: url, keep: original)
+                    .ignoresSafeArea()
+                    .presentationDetents([.large])
+            }
         case .saveFolder:
             SaveFolderPicker { url in
                 if let url { client.chooseSaveFolder(url) }
@@ -1189,8 +1197,23 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 if client.canCopy(item) { clipboardCopyButton(for: item) }
             }
+        } else if !item.incoming, let source = ActivityThumbs.meta(for: item.id)?.source {
+            Button { openSent(item, source: source) } label: {
+                ActivityRow(item: item, canOpen: true)
+            }
+            .buttonStyle(.plain)
         } else {
             ActivityRow(item: item, canOpen: false)
+        }
+    }
+
+    /// A sent item opens from where it was sent: Files or the Photo Library.
+    private func openSent(_ item: ActivityRecord, source: TransferSource) {
+        SentOriginal.open(source, name: item.title) { result in
+            switch result {
+            case .success(let original): showSheet(.sent(original))
+            case .failure(let error): actionError = error.localizedDescription
+            }
         }
     }
 
@@ -1612,7 +1635,8 @@ private struct SendSelection {
 private enum PhoneSheet: Identifiable {
     case manualPairing, feature(ConnectionFeature), sendChoice(TrustedPeer), sendPicker(TrustedPeer)
     case sendPhotoPicker(TrustedPeer), sendReview(TrustedPeer)
-    case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile), saveFolder, clipboard(ActivityRecord)
+    case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile), sent(SentOriginal), saveFolder
+    case clipboard(ActivityRecord)
 
     var id: String {
         switch self {
@@ -1625,6 +1649,7 @@ private enum PhoneSheet: Identifiable {
         case .qrScanner: "qr-scanner"
         case .photoChoice: "photo-choice"
         case .received(let file): "received-\(file.id)"
+        case .sent(let original): "sent-\(original.id)"
         case .saveFolder: "save-folder"
         case .clipboard(let item): "clipboard-\(item.id)"
         }
@@ -1655,19 +1680,45 @@ private struct ReceivedFileSheet: View {
     let item: ReceivedFile
     let client: PullClient
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var preview: UIImage?
-    @State private var note = ""
     @State private var action: FileAction?
-    @State private var savingToPhotos = false
 
     private enum FileAction: String, Identifiable {
-        case preview, share, export
+        case share, export
         var id: String { rawValue }
     }
 
-    private var media: Bool { PullClient.isPhotoOrVideo(item.name) }
+    /// Photos, videos iOS plays, PDF, Office and iWork documents, text, ZIP.
+    private var previewable: Bool { QLPreviewController.canPreview(item.url as NSURL) }
+
+    /// The folder in Files, when the file is in Porthole's own folder.
+    private var filesFolder: URL? {
+        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let folder = item.url.deletingLastPathComponent().standardizedFileURL
+        guard folder.path.hasPrefix(documents.standardizedFileURL.path) else { return nil }
+        var components = URLComponents()
+        components.scheme = "shareddocuments"
+        components.path = folder.path
+        return components.url
+    }
 
     var body: some View {
+        Group {
+            if previewable {
+                // What iOS can show opens straight in Quick Look, as in Files.
+                QuickLookFile(url: item.url, keep: item)
+                    .ignoresSafeArea()
+            } else {
+                details
+            }
+        }
+        .presentationDetents(detents)
+    }
+
+    private var detents: Set<PresentationDetent> { previewable ? [.large] : [.medium, .large] }
+
+    private var details: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
@@ -1677,44 +1728,34 @@ private struct ReceivedFileSheet: View {
                                 .resizable()
                                 .scaledToFit()
                         } else {
-                            Image(systemName: media ? "photo.on.rectangle" : "doc.fill")
+                            Image(systemName: "doc.fill")
                                 .font(.largeTitle)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, minHeight: 96)
                         }
                     }
-                    .frame(maxHeight: 280)
+                    .frame(maxHeight: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityHidden(true)
                     Text(item.name)
                         .font(.headline)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
-                    Text(note.isEmpty ? "Saved in \(item.folderName)." : note)
+                    Text("iOS can’t preview this format. Open it in an app that can, such as VLC.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    if QLPreviewController.canPreview(item.url as NSURL) {
-                        GlassCapsuleButton(title: "Open preview", systemImage: "eye", prominent: true) {
-                            action = .preview
-                        }
+                    Text("Saved in \(item.folderName).")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: true) {
+                        action = .share
                     }
-                    if media {
-                        GlassCapsuleButton(title: savingToPhotos ? "Saving…" : "Save to Photos", systemImage: "photo") {
-                            savingToPhotos = true
-                            client.saveToPhotos(item.url) { [item] ok in
-                                // Keep a provider preview alive until Photos has consumed the file.
-                                withExtendedLifetime(item) {
-                                    savingToPhotos = false
-                                    note = ok ? "Saved to Photos" : "Unable to save to Photos. Check photo permissions and try again."
-                                    AccessibilityNotification.Announcement(note).post()
-                                }
-                            }
-                        }
-                        .disabled(savingToPhotos)
+                    if let filesFolder {
+                        GlassCapsuleButton(title: "Show in Files", systemImage: "folder") { openURL(filesFolder) }
                     }
-                    GlassCapsuleButton(title: "Save a copy to Files", systemImage: "folder") { action = .export }
-                    GlassCapsuleButton(title: "Share", systemImage: "square.and.arrow.up") { action = .share }
+                    GlassCapsuleButton(title: "Save a Copy to Files", systemImage: "square.and.arrow.down") { action = .export }
                 }
                 .padding(20)
             }
@@ -1724,39 +1765,16 @@ private struct ReceivedFileSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
-        .presentationDetents([.medium, .large])
         .sheet(item: $action) { action in
             switch action {
-            case .preview: QuickLookPreview(file: item)
             case .share: ActivitySheet(file: item)
             case .export: ExportPicker(file: item)
             }
         }
         .task(id: item.id) {
-            let thumbnail = await FileThumb.image(url: item.url, maxPixelSize: 960)
+            let thumbnail = await ActivityThumbs.thumbnail(of: item.url)
             if !Task.isCancelled { preview = thumbnail }
         }
-    }
-}
-
-private struct QuickLookPreview: UIViewControllerRepresentable {
-    let file: ReceivedFile
-
-    func makeCoordinator() -> Coordinator { Coordinator(file: file) }
-
-    func makeUIViewController(context: Context) -> QLPreviewController {
-        let preview = QLPreviewController()
-        preview.dataSource = context.coordinator
-        return preview
-    }
-
-    func updateUIViewController(_ controller: QLPreviewController, context: Context) { }
-
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let file: ReceivedFile
-        init(file: ReceivedFile) { self.file = file }
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { file.url as NSURL }
     }
 }
 
@@ -1971,7 +1989,11 @@ private struct ActivityRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            FileMark(name: item.title, file: file, glyph: glyph)
+            if item.isFile {
+                ActivityFileThumb(id: item.id, name: item.title)
+            } else {
+                FileMark(name: item.title, file: file, glyph: glyph)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .font(.subheadline.weight(.medium))
@@ -1993,5 +2015,57 @@ private struct ActivityRow: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A file's picture in Activity: what iOS drew when it was sent or received,
+/// with a video's length. The type badge only when iOS had no picture.
+private struct ActivityFileThumb: View {
+    let id: UUID
+    let name: String
+    @State private var image: UIImage?
+    @State private var duration: TimeInterval?
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 48, height: 48)
+            } else {
+                TypeChip(name: name)
+                    .frame(width: 40, height: 48)
+                    .frame(width: 48, height: 48)
+            }
+            if let duration {
+                Text(ActivityThumbs.format(duration))
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .padding(3)
+            }
+        }
+        .frame(width: 48, height: 48)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            if image != nil {
+                RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08))
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: id) { await load() }
+        .onReceive(NotificationCenter.default.publisher(for: .portholeActivityThumb)) { note in
+            guard (note.object as? UUID) == id else { return }
+            Task { await load() }
+        }
+    }
+
+    @MainActor
+    private func load() async {
+        duration = ActivityThumbs.meta(for: id)?.duration
+        let loaded = await ActivityThumbs.image(for: id)
+        if !Task.isCancelled { image = loaded }
     }
 }
