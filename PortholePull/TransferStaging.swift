@@ -25,7 +25,7 @@ enum TransferStaging {
 
         var errorDescription: String? {
             switch self {
-            case .cancelled: return "File preparation was cancelled."
+            case .cancelled: return "File preparation was canceled."
             case .invalidFile: return "Select non-empty regular files."
             case .desktopFileLimit: return "This file is larger than Porthole on the PC accepts. Update Porthole on the PC."
             case .batchLimit: return "Select up to 2 TB of files per transfer."

@@ -175,9 +175,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         lock.unlock()
         if old != access { ready = false }
         switch access {
-        case .authorized: accessLabel = "Full access"
-        case .limited: accessLabel = "Limited access"
-        case .denied: accessLabel = "Access denied"
+        case .authorized: accessLabel = "Full Access"
+        case .limited: accessLabel = "Limited Access"
+        case .denied: accessLabel = "None"
         case .restricted: accessLabel = "Restricted"
         case .notDetermined: accessLabel = "Not requested"
         @unknown default: accessLabel = "Unknown"

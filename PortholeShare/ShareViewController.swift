@@ -1191,7 +1191,7 @@ private final class ShareTransfer {
                 if response == "CANCELLED" {
                     // Cancelled on the PC: it deleted what arrived; nothing continues it.
                     try? self.journalBatch?.discard()
-                    self.fail("Cancelled on \(self.peer.name). Items already sent stay there.", retry: false)
+                    self.fail("Canceled on \(self.peer.name). Items already sent stay there.", retry: false)
                     return
                 }
                 guard response.hasPrefix("OFFSET "), let offset = Int64(response.dropFirst(7)),
@@ -1368,7 +1368,7 @@ private final class ShareTransfer {
                 TransferDrop.send(unsent, to: destination)
             }
             try? self.journalBatch?.discard()
-            self.fail("Sending cancelled. Items already sent stay on \(self.peer.name).", retry: false)
+            self.fail("Sending canceled. Items already sent stay on \(self.peer.name).", retry: false)
         }
     }
 

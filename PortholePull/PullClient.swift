@@ -1552,7 +1552,7 @@ final class PullClient: ObservableObject {
                         DispatchQueue.main.async {
                             if self.receiveProgress?.transferID == transfer.id { self.setReceiveProgress(nil) }
                             if self.fileSendPeer?.id == peer.id {
-                                self.status = "\(self.computerName) cancelled sending \(transfer.name)."
+                                self.status = "\(self.computerName) canceled sending \(transfer.name)."
                             }
                         }
                     }

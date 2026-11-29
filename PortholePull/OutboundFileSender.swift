@@ -412,9 +412,9 @@ final class OutboundFileSender: ObservableObject {
             if !self.files.isEmpty, self.files.allSatisfy(\.sent) {
                 self.publish(.sent, progress: 1, message: "All files have already been saved on your PC.")
             } else if uncertain {
-                self.publish(.cancelled, message: "Transfer cancelled while confirming a file. Check the PC before retrying that file.")
+                self.publish(.cancelled, message: "Transfer canceled while confirming a file. Check the PC before retrying that file.")
             } else {
-                self.publish(.cancelled, message: "Sending cancelled. Items already sent stay on the PC.")
+                self.publish(.cancelled, message: "Sending canceled. Items already sent stay on the PC.")
             }
         }
     }
@@ -725,7 +725,7 @@ final class OutboundFileSender: ObservableObject {
         try? journalBatch?.discard()
         journalBatch = nil
         DispatchQueue.main.async { self.pendingCount = 0 }
-        publish(.cancelled, message: "Cancelled on \(destination?.name ?? "the PC"). Items already sent stay there.")
+        publish(.cancelled, message: "Canceled on \(destination?.name ?? "the PC"). Items already sent stay there.")
     }
 
     private func armTimeout(_ token: UUID, seconds: Double = 30) {
