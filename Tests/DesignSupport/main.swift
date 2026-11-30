@@ -103,6 +103,15 @@ func testStorageReferences() throws {
         require(!FileManager.default.fileExists(atPath: local.appendingPathComponent("not-recorded.pdf").path),
                 "receipt failure left an untracked publication")
     }
+    let canceled = try write("canceled.tmp", "canceled data")
+    do {
+        _ = try storage.save(canceled, named: "canceled.pdf", plan: { _ in throw CancellationError() })
+        fatalError("canceled save was published")
+    } catch is CancellationError {
+        require(FileManager.default.fileExists(atPath: canceled.path), "storage removed the source before cleanup")
+        require(!FileManager.default.fileExists(atPath: local.appendingPathComponent("canceled.pdf").path),
+                "canceled save left a published file")
+    }
 }
 
 func testLegacyAndClipboardHistory() throws {

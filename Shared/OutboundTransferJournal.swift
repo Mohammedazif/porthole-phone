@@ -149,7 +149,7 @@ struct OutboundTransferJournal {
         #endif
         return try withCatalog {
             try reclaim()
-            guard try batches().count < 8 else { throw CocoaError(.fileWriteOutOfSpace) }
+            guard try batches().count < 8 else { throw TransferStaging.Failure.pendingBatchLimit }
             let id = UUID()
             let folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false)

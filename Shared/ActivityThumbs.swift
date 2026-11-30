@@ -32,7 +32,7 @@ enum ActivityThumbs {
     }
 
     /// Saves a row's picture and details. A nil image keeps the type icon.
-    static func store(_ image: UIImage?, meta: Meta, for id: UUID) {
+    static func store(_ image: UIImage?, meta: Meta?, for id: UUID) {
         guard let folder else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -47,7 +47,7 @@ enum ActivityThumbs {
                     cache.setObject(small, forKey: id as NSUUID)
                 }
             }
-            if let url = file(id, "json") {
+            if let meta, let url = file(id, "json") {
                 try JSONEncoder().encode(meta).write(to: url, options: .atomic)
                 metaLock.lock(); metaCache[id] = meta; metaLock.unlock()
             }
@@ -76,6 +76,14 @@ enum ActivityThumbs {
               let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return nil }
         metaLock.lock(); metaCache[id] = meta; metaLock.unlock()
         return meta
+    }
+
+    static func rememberSource(_ source: TransferSource, for id: UUID) {
+        guard !source.isStaged else { return }
+        var details = meta(for: id) ?? Meta()
+        guard details.source != source else { return }
+        details.source = source
+        store(nil, meta: details, for: id)
     }
 
     static func remove(_ ids: [UUID]) {

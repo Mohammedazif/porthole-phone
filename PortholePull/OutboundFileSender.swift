@@ -59,6 +59,7 @@ final class OutboundFileSender: ObservableObject {
     private var files: [Item] = []
     private var journalBatch: OutboundTransferJournal.Batch?
     private var manifest: OutboundTransferManifest?
+    private var keepsPending = false
     private var link: NWConnection?
     private let readerLock = NSLock()
     private var currentReader: TransferBodyReader?
@@ -167,6 +168,11 @@ final class OutboundFileSender: ObservableObject {
                           source: file.source.isStaged ? nil : file.source)
                 })
                 let reviewed = try batch.saveSelection(manifest, version: peer.receiveVersion)
+                for (file, pick) in zip(reviewed.files, picks) {
+                    if file.isStaged, case .photo(let identifier?, _) = pick {
+                        ActivityThumbs.rememberSource(.photo(asset: identifier, resource: file.name), for: file.id)
+                    }
+                }
                 self.files = reviewed.files.enumerated().map { index, file in
                     Item(id: file.id, url: batch.itemURL(named: file.name, index: index), name: file.name,
                          bytes: file.bytes, digest: file.digest, source: file.source ?? .staged)
@@ -177,7 +183,10 @@ final class OutboundFileSender: ObservableObject {
             } catch {
                 self.cleanUp()
                 if self.preparation.isCancelled(attempt) { self.publish(.cancelled, message: "") }
-                else { self.fail(error.localizedDescription) }
+                else {
+                    DiagnosticLog.note("send: file preparation failed (\(error.localizedDescription))")
+                    self.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -311,6 +320,7 @@ final class OutboundFileSender: ObservableObject {
             }
             self.journalBatch = batch
             self.manifest = manifest
+            self.keepsPending = true
             self.destination = manifest.destination
             self.protocolVersion = manifest.version
             self.files = manifest.files.enumerated().map { index, file in
@@ -348,6 +358,7 @@ final class OutboundFileSender: ObservableObject {
             do { try batch.save(manifest) }
             catch { self.fail("Unable to save the transfer state on this iPhone."); return }
             self.manifest = manifest
+            self.keepsPending = true
             self.destination = current
             self.protocolVersion = version
             self.batch = self.files.indices.filter { !self.files[$0].sent }
@@ -535,7 +546,9 @@ final class OutboundFileSender: ObservableObject {
             try journalBatch.record(ShareReceipt(id: file.id, date: Date(), peerName: manifest.destination.name,
                                             name: file.name, bytes: file.bytes,
                                             pairingID: manifest.destination.stableID))
-            let sent = (id: file.id, source: file.source, url: file.url)
+            let source = file.source.isStaged ? ActivityThumbs.meta(for: file.id)?.source ?? .staged : file.source
+            ActivityThumbs.rememberSource(source, for: file.id)
+            let sent = (id: file.id, source: source, url: file.url)
             Task.detached(priority: .utility) { await ActivityThumbs.captureSent(id: sent.id, source: sent.source, url: sent.url) }
             manifest.files[index].sent = true
             try journalBatch.save(manifest)
@@ -765,9 +778,10 @@ final class OutboundFileSender: ObservableObject {
 
     private func cleanUp(discard: Bool = false) {
         stopConnection()
-        if discard || (manifest?.pendingCount ?? 0) == 0 { try? journalBatch?.discard() }
+        if discard || !keepsPending || (manifest?.pendingCount ?? 0) == 0 { try? journalBatch?.discard() }
         journalBatch = nil
         manifest = nil
+        keepsPending = false
         files = []
         batch = []
         onSaved = nil

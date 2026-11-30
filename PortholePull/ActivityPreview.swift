@@ -7,8 +7,7 @@ import UIKit
 /// The original of something sent from this iPhone, opened for a preview:
 /// the file in Files, or the item in the Photo Library. Releases its access
 /// (or its temporary copy) once the preview closes.
-final class SentOriginal: Identifiable {
-    let id = UUID()
+final class SentOriginal {
     let name: String
     let url: URL?
     let player: AVPlayer?

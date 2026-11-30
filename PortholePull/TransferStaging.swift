@@ -21,7 +21,7 @@ enum TransferStaging {
     }
 
     enum Failure: LocalizedError {
-        case cancelled, invalidFile, desktopFileLimit, batchLimit, sharedBudget, insufficientSpace, changed
+        case cancelled, invalidFile, desktopFileLimit, batchLimit, pendingBatchLimit, sharedBudget, insufficientSpace, changed
 
         var errorDescription: String? {
             switch self {
@@ -29,6 +29,7 @@ enum TransferStaging {
             case .invalidFile: return "Select non-empty regular files."
             case .desktopFileLimit: return "This file is larger than Porthole on the PC accepts. Update Porthole on the PC."
             case .batchLimit: return "Select up to 2 TB of files per transfer."
+            case .pendingBatchLimit: return "Porthole has eight pending sends. Finish or discard a pending transfer in Porthole, then try again."
             case .sharedBudget: return "Pending transfers use the shared file limit. Complete or discard a pending transfer first."
             case .insufficientSpace: return "Not enough space to prepare these files. Free space or select fewer files."
             case .changed: return "A selected file changed while it was being prepared. Select it again."

@@ -349,14 +349,14 @@ struct ContentView: View {
         case .photoChoice(let peer, let ids):
             choiceSheet(peer: peer, ids: ids)
         case .received(let item):
-            ReceivedFileSheet(item: item, client: client)
-        case .sent(let original):
-            if let player = original.player {
+            FilePreviewSheet(name: item.name, url: item.url, folderName: item.folderName,
+                             activityID: item.referenceID, keep: item)
+        case .sent(let record, let original, let error):
+            if let original, let player = original.player {
                 SentVideoPreview(original: original, player: player)
-            } else if let url = original.url {
-                QuickLookFile(url: url, keep: original)
-                    .ignoresSafeArea()
-                    .presentationDetents([.large])
+            } else {
+                FilePreviewSheet(name: record.title, url: original?.url, folderName: nil,
+                                 activityID: record.id, keep: original, unavailable: error)
             }
         case .saveFolder:
             SaveFolderPicker { url in
@@ -1249,7 +1249,7 @@ struct ContentView: View {
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         } else if let reference = item.fileReference {
             Button { openReceived(reference) } label: {
-                ActivityRow(item: item, canOpen: true)
+                ActivityRow(item: item, canOpen: true, client: client)
             }
             .buttonStyle(.plain)
         } else if !item.isFile {
@@ -1260,8 +1260,8 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 if client.canCopy(item) { clipboardCopyButton(for: item) }
             }
-        } else if !item.incoming, let source = ActivityThumbs.meta(for: item.id)?.source {
-            Button { openSent(item, source: source) } label: {
+        } else if !item.incoming {
+            Button { openSent(item) } label: {
                 ActivityRow(item: item, canOpen: true)
             }
             .buttonStyle(.plain)
@@ -1271,11 +1271,15 @@ struct ContentView: View {
     }
 
     /// A sent item opens from where it was sent: Files or the Photo Library.
-    private func openSent(_ item: ActivityRecord, source: TransferSource) {
+    private func openSent(_ item: ActivityRecord) {
+        guard let source = ActivityThumbs.meta(for: item.id)?.source else {
+            showSheet(.sent(item, nil, "The original is no longer available to Porthole on this iPhone."))
+            return
+        }
         SentOriginal.open(source, name: item.title) { result in
             switch result {
-            case .success(let original): showSheet(.sent(original))
-            case .failure(let error): actionError = error.localizedDescription
+            case .success(let original): showSheet(.sent(item, original, nil))
+            case .failure(let error): showSheet(.sent(item, nil, error.localizedDescription))
             }
         }
     }
@@ -1487,12 +1491,20 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .swipeActions {
-                        Button("Forget PC", role: .destructive) { forgettingPC = pc }
-                        Button("Rename") {
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button {
+                            forgettingPC = pc
+                        } label: {
+                            Label("Forget PC", systemImage: "trash")
+                        }
+                        .tint(.red)
+                        Button {
                             renameDraft = pc.alias ?? ""
                             renamingPC = pc
+                        } label: {
+                            Label("Rename", systemImage: "pencil")
                         }
+                        .tint(.blue)
                     }
                     .contextMenu { savedPCActions(pc) }
                 }
@@ -1733,7 +1745,8 @@ private struct SendSelection {
 private enum PhoneSheet: Identifiable {
     case manualPairing, feature(ConnectionFeature), sendChoice(TrustedPeer), sendPicker(TrustedPeer)
     case sendPhotoPicker(TrustedPeer), sendReview(TrustedPeer)
-    case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile), sent(SentOriginal), saveFolder
+    case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile)
+    case sent(ActivityRecord, SentOriginal?, String?), saveFolder
     case clipboard(ActivityRecord)
 
     var id: String {
@@ -1747,7 +1760,7 @@ private enum PhoneSheet: Identifiable {
         case .qrScanner: "qr-scanner"
         case .photoChoice: "photo-choice"
         case .received(let file): "received-\(file.id)"
-        case .sent(let original): "sent-\(original.id)"
+        case .sent(let record, _, _): "sent-\(record.id)"
         case .saveFolder: "save-folder"
         case .clipboard(let item): "clipboard-\(item.id)"
         }
@@ -1774,9 +1787,13 @@ private final class ReceivedFile: Identifiable {
     deinit { release(url) }
 }
 
-private struct ReceivedFileSheet: View {
-    let item: ReceivedFile
-    let client: PullClient
+private struct FilePreviewSheet: View {
+    let name: String
+    let url: URL?
+    let folderName: String?
+    let activityID: UUID
+    let keep: AnyObject?
+    var unavailable: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var preview: UIImage?
@@ -1787,14 +1804,21 @@ private struct ReceivedFileSheet: View {
         var id: String { rawValue }
     }
 
-    /// Photos, videos iOS plays, PDF, Office and iWork documents, text, ZIP.
-    private var previewable: Bool { QLPreviewController.canPreview(item.url as NSURL) }
+    private var fileExtension: String { (name as NSString).pathExtension.lowercased() }
+    private var isArchive: Bool { ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"].contains(fileExtension) }
+
+    private var previewURL: URL? {
+        guard let url, !isArchive, !["exe", "msi", "dll", "apk", "ipa"].contains(fileExtension),
+              QLPreviewController.canPreview(url as NSURL) else { return nil }
+        return url
+    }
 
     /// The folder in Files, when the file is in Porthole's own folder.
     private var filesFolder: URL? {
-        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
-        let folder = item.url.deletingLastPathComponent().standardizedFileURL
-        guard folder.path.hasPrefix(documents.standardizedFileURL.path) else { return nil }
+        guard let url, let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let folder = url.deletingLastPathComponent().standardizedFileURL
+        let root = documents.standardizedFileURL.path
+        guard folder.path == root || folder.path.hasPrefix(root + "/") else { return nil }
         var components = URLComponents()
         components.scheme = "shareddocuments"
         components.path = folder.path
@@ -1803,9 +1827,9 @@ private struct ReceivedFileSheet: View {
 
     var body: some View {
         Group {
-            if previewable {
+            if let previewURL {
                 // What iOS can show opens straight in Quick Look, as in Files.
-                QuickLookFile(url: item.url, keep: item)
+                QuickLookFile(url: previewURL, keep: keep)
                     .ignoresSafeArea()
             } else {
                 details
@@ -1814,7 +1838,14 @@ private struct ReceivedFileSheet: View {
         .presentationDetents(detents)
     }
 
-    private var detents: Set<PresentationDetent> { previewable ? [.large] : [.medium, .large] }
+    private var detents: Set<PresentationDetent> { previewURL != nil ? [.large] : [.medium, .large] }
+
+    private var detailMessage: String {
+        if let unavailable { return unavailable }
+        if fileExtension == "zip" { return "Open the ZIP in Files to extract its contents." }
+        if ["exe", "msi", "dll"].contains(fileExtension) { return "This file can be opened on Windows." }
+        return "iOS can’t preview this format. Use Open In to choose an app."
+    }
 
     private var details: some View {
         NavigationStack {
@@ -1835,63 +1866,74 @@ private struct ReceivedFileSheet: View {
                     .frame(maxHeight: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityHidden(true)
-                    Text(item.name)
+                    Text(name)
                         .font(.headline)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
-                    Text("iOS can’t preview this format. Open it in an app that can, such as VLC.")
+                    Text(detailMessage)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Text("Saved in \(item.folderName).")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: true) {
-                        action = .share
+                    if let folderName {
+                        Text("Saved in \(folderName).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    if url != nil {
+                        GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: true) {
+                            action = .share
+                        }
                     }
                     if let filesFolder {
                         GlassCapsuleButton(title: "Show in Files", systemImage: "folder") { openURL(filesFolder) }
                     }
-                    GlassCapsuleButton(title: "Save a Copy to Files", systemImage: "square.and.arrow.down") { action = .export }
+                    if url != nil {
+                        GlassCapsuleButton(title: "Save a Copy to Files", systemImage: "square.and.arrow.down") { action = .export }
+                    }
                 }
                 .padding(20)
             }
-            .navigationTitle("Received file")
+            .navigationTitle(folderName == nil ? "Sent file" : "Received file")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
         .sheet(item: $action) { action in
-            switch action {
-            case .share: ActivitySheet(file: item)
-            case .export: ExportPicker(file: item)
+            if let url {
+                switch action {
+                case .share: ActivitySheet(url: url, keep: keep)
+                case .export: ExportPicker(url: url, keep: keep)
+                }
             }
         }
-        .task(id: item.id) {
-            let thumbnail = await ActivityThumbs.thumbnail(of: item.url)
+        .task(id: activityID) {
+            var thumbnail = await ActivityThumbs.image(for: activityID)
+            if thumbnail == nil, let url { thumbnail = await ActivityThumbs.thumbnail(of: url) }
             if !Task.isCancelled { preview = thumbnail }
         }
     }
 }
 
 private struct ExportPicker: UIViewControllerRepresentable {
-    let file: ReceivedFile
+    let url: URL
+    let keep: AnyObject?
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        UIDocumentPickerViewController(forExporting: [file.url], asCopy: true)
+        UIDocumentPickerViewController(forExporting: [url], asCopy: true)
     }
 
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) { }
 }
 
 private struct ActivitySheet: UIViewControllerRepresentable {
-    let file: ReceivedFile
+    let url: URL
+    let keep: AnyObject?
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { [file] _, _, _, _ in withExtendedLifetime(file) { } }
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { [keep] _, _, _, _ in withExtendedLifetime(keep) { } }
         return controller
     }
 
@@ -2071,6 +2113,7 @@ private struct ActivityRow: View {
     let item: PullClient.ActivityItem
     var file: URL?
     var canOpen = false
+    var client: PullClient?
 
     private var subtitle: String {
         guard let bytes = item.bytes else { return item.detail }
@@ -2088,7 +2131,10 @@ private struct ActivityRow: View {
     var body: some View {
         HStack(spacing: 12) {
             if item.isFile {
-                ActivityFileThumb(id: item.id, name: item.title)
+                ActivityFileThumb(id: item.id, name: item.title) {
+                    guard let client, let reference = item.fileReference else { return nil }
+                    return await client.localReceivedThumbnail(reference)
+                }
             } else {
                 FileMark(name: item.title, file: file, glyph: glyph)
             }
@@ -2121,6 +2167,7 @@ private struct ActivityRow: View {
 private struct ActivityFileThumb: View {
     let id: UUID
     let name: String
+    var fallback: () async -> UIImage?
     @State private var image: UIImage?
     @State private var duration: TimeInterval?
 
@@ -2163,7 +2210,8 @@ private struct ActivityFileThumb: View {
     @MainActor
     private func load() async {
         duration = ActivityThumbs.meta(for: id)?.duration
-        let loaded = await ActivityThumbs.image(for: id)
+        var loaded = await ActivityThumbs.image(for: id)
+        if loaded == nil { loaded = await fallback() }
         if !Task.isCancelled { image = loaded }
     }
 }

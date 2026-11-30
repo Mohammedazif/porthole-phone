@@ -568,7 +568,7 @@ final class ShareViewController: UIViewController {
     private func presentFiles(_ items: [ShareTransfer.Item]) {
         guard !closing else { return }
         for (index, item) in items.enumerated() {
-            let tile = thumbnail(for: item.name, url: item.url)
+            let tile = thumbnail(for: item.name, url: item.url, activityID: item.id)
             let name = UILabel()
             name.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 15, weight: .medium))
             name.adjustsFontForContentSizeCategory = true
@@ -617,7 +617,7 @@ final class ShareViewController: UIViewController {
 
     /// iOS's thumbnail for the item, over Porthole's file-type tile until
     /// (and unless) iOS has one.
-    private func thumbnail(for name: String, url: URL?, image known: UIImage? = nil) -> UIView {
+    private func thumbnail(for name: String, url: URL?, image known: UIImage? = nil, activityID: UUID? = nil) -> UIView {
         let tile = FileTile(fileExtension: (name as NSString).pathExtension)
         let holder = UIView()
         holder.isAccessibilityElement = false
@@ -650,6 +650,7 @@ final class ShareViewController: UIViewController {
                                                        scale: UIScreen.main.scale, representationTypes: .thumbnail)
             QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
                 guard let picture = representation?.uiImage else { return }
+                if let activityID { ActivityThumbs.store(picture, meta: nil, for: activityID) }
                 DispatchQueue.main.async {
                     image.image = picture
                     image.isHidden = false
@@ -789,6 +790,7 @@ private final class ShareTransfer {
     private var manifest: OutboundTransferManifest?
     private var buffer = Data()
     private var stopped = false
+    private var sendStarted = false
     private var awaitingReceipt = false
     private var protocolVersion: Int?
     private var lastProgressAt = DispatchTime.now()
@@ -830,6 +832,7 @@ private final class ShareTransfer {
                 self.fail("Porthole could not locate the prepared files.", retry: false)
                 return
             }
+            self.sendStarted = true
             manifest.version = version
             do { try batch.save(manifest) }
             catch { self.fail("Unable to save the transfer state on this iPhone."); return }
@@ -857,6 +860,10 @@ private final class ShareTransfer {
         queue.async {
             let sending = self.connection != nil && !self.stopped && (self.manifest?.pendingCount ?? 0) > 0
             let next = self.files.indices.first { !self.acknowledged.contains($0) }.map { self.files[$0].name }
+            if !self.sendStarted {
+                try? self.journalBatch?.discard()
+                self.journalBatch = nil
+            }
             self.stop()
             guard sending, let next else { return }
             Self.postPaused(next)
@@ -1183,7 +1190,7 @@ private final class ShareTransfer {
         if batch.isEmpty { sent(sessionClosed: true); return }
         let search = SavedPCConnection(peer: peer, port: 47733, queue: queue)
         savedPCSearch = search
-        updateStatus("Finding \(peer.name) on Wi-Fi…", progress: Double(acknowledged.count) / Double(files.count))
+        updateStatus("Finding \(peer.name) on Wi-Fi…")
         search.start { [weak self] result in
             guard let self, !self.stopped else { return }
             self.savedPCSearch = nil
@@ -1332,9 +1339,9 @@ private final class ShareTransfer {
                 if now.uptimeNanoseconds - self.lastProgressAt.uptimeNanoseconds >= 150_000_000 {
                     self.lastProgressAt = now
                     // How far, in bytes: "54 MB of 4.2 GB · 1%".
-                    let total = self.files.reduce(Int64(0)) { $0 + $1.bytes }
-                    let done = self.acknowledged.reduce(Int64(0)) { $0 + self.files[$1].bytes } + item.bytes - remaining
-                    let fraction = total > 0 ? min(0.99, Double(done) / Double(total)) : 0
+                    let total = self.totalBytes
+                    let done = self.savedBytes + item.bytes - remaining
+                    let fraction = self.sendingFraction(bytes: done)
                     let sent = ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
                     let all = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
                     self.updateStatus("Sending · \(sent) of \(all) · \(Int(fraction * 100))%", progress: fraction)
@@ -1342,6 +1349,14 @@ private final class ShareTransfer {
                 self.pump(at: cursor, left: remaining, on: link)
             }
         } catch { fail("Unable to read \(item.name).") }
+    }
+
+    private var totalBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
+    private var savedBytes: Int64 { acknowledged.reduce(0) { $0 + files[$1].bytes } }
+
+    private func sendingFraction(bytes: Int64) -> Double {
+        let total = totalBytes
+        return total > 0 ? min(0.99, Double(bytes) / Double(total)) : 0
     }
 
     private func accept(_ cursor: Int, on link: NWConnection) {
@@ -1357,6 +1372,7 @@ private final class ShareTransfer {
             try journal.record(ShareReceipt(id: item.id, date: Date(), peerName: manifest.destination.name,
                                             name: item.name, bytes: item.bytes,
                                             pairingID: manifest.destination.stableID))
+            ActivityThumbs.rememberSource(item.source, for: item.id)
             // The picture for this row in Porthole's Activity, taken while the file is at hand.
             let sent = (id: item.id, url: item.url, source: item.source == .staged ? nil : item.source)
             Task.detached(priority: .utility) { await ActivityThumbs.capture(id: sent.id, fileAt: sent.url, source: sent.source) }
@@ -1369,7 +1385,7 @@ private final class ShareTransfer {
         self.manifest = manifest
         acknowledged.insert(index)
         DispatchQueue.main.async { self.onSaved(index) }
-        updateStatus("Saved \(item.name) on your PC.", progress: Double(acknowledged.count) / Double(files.count))
+        updateStatus("Saved \(item.name) on your PC.", progress: sendingFraction(bytes: savedBytes))
         sendFile(at: cursor + 1, on: link)
     }
 

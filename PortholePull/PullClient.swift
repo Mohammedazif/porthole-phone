@@ -146,7 +146,7 @@ final class PullClient: ObservableObject {
     private var originalDownload: PhotoExportStaging?
     private var originalAccessMonitor: DispatchSourceTimer?
     private var choiceTimer: DispatchWorkItem?
-    private final class MatchCancellation {
+    private final class CancellationFlag {
         private let lock = NSLock()
         private var stopped = false
         func cancel() { lock.lock(); stopped = true; lock.unlock() }
@@ -156,7 +156,7 @@ final class PullClient: ObservableObject {
             return stopped
         }
     }
-    private var matchCancellation: MatchCancellation?
+    private var matchCancellation: CancellationFlag?
     private struct DeferredLine {
         let text: String
         let queued: (() -> Void)?
@@ -186,13 +186,14 @@ final class PullClient: ObservableObject {
         let phase: Phase
         /// The PC's own name, as everywhere else in Porthole.
         var from = "PC"
+        var failure: String?
 
         var message: String {
             switch phase {
             case .receiving: return "Receiving from \(from)"
             case .saving: return "Saving to Files"
             case .interrupted: return "Transfer interrupted. It continues when \(from) is back."
-            case .failed: return "Unable to save the file. Check available storage, then send it again from \(from)."
+            case .failed: return failure ?? "Unable to save the file. Send it again from \(from)."
             }
         }
     }
@@ -308,8 +309,7 @@ final class PullClient: ObservableObject {
     /// checksum so far, so it continues without reading that part again.
     private var pausedPush: (id: String, offset: Int, hasher: SHA256?)?
     /// Files cancelled while being saved, read on the saving queue.
-    private let cancelledSavesLock = NSLock()
-    private var cancelledSaves = Set<String>()
+    private var pushCancellation: CancellationFlag?
     private var activeObserver: NSObjectProtocol?
     private var lastReceiveProgressAt = DispatchTime(uptimeNanoseconds: 0)
     private var pushStage: IncomingTransferStore.Stage?
@@ -471,13 +471,7 @@ final class PullClient: ObservableObject {
         queue.async {
             guard let transfer = self.pushTransfer, self.incomingOperation != nil, !self.pushStopping else { return }
             self.pushStopping = true
-            if self.pushStage == nil {
-                // All of it arrived and it's being saved: it stops before it
-                // lands in the folder, and the PC hears NO then.
-                self.cancelledSavesLock.lock()
-                self.cancelledSaves.insert(transfer.id)
-                self.cancelledSavesLock.unlock()
-            }
+            self.pushCancellation?.cancel()
             self.send("STOP \(transfer.id)\n")
             BackgroundSend.receiving.finish(success: false)
             DispatchQueue.main.async {
@@ -953,6 +947,17 @@ final class PullClient: ObservableObject {
 
     func releaseReceivedPreview(_ url: URL) { fileQueue.async { self.fileStorage.releasePreview(url) } }
 
+    func localReceivedThumbnail(_ reference: ReceivedFileReference) async -> UIImage? {
+        guard reference.folderBookmark == nil else { return nil }
+        let url: URL? = await withCheckedContinuation { continuation in
+            openReceived(reference) { continuation.resume(returning: try? $0.get()) }
+        }
+        guard let url else { return nil }
+        let thumbnail = await ActivityThumbs.thumbnail(of: url)
+        if let thumbnail { ActivityThumbs.store(thumbnail, meta: nil, for: reference.id) }
+        return thumbnail
+    }
+
     func canCopy(_ item: ActivityItem) -> Bool {
         item.clipboardText != nil || item.clipboardImage.flatMap(historyStore.clipboardImageURL) != nil
     }
@@ -1306,10 +1311,10 @@ final class PullClient: ObservableObject {
         bodyLeft = 0
         bodyClipboardGeneration = nil
         lastRemoteClipboardAt = nil
-        if let interrupted = pushTransfer {
+        if let interrupted = pushTransfer, !pushStopping {
             reportReceive(interrupted, received: interrupted.bytes - pushLeft, phase: .interrupted)
         }
-        abortPush()
+        abortPush(discard: pushStopping)
     }
 
     /// The UI uses local pairing drafts. Reconnects only use a previously verified identity.
@@ -2065,7 +2070,7 @@ final class PullClient: ObservableObject {
     private func matchOriginal(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,
                                detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer) {
         matching = true
-        let cancellation = MatchCancellation()
+        let cancellation = CancellationFlag()
         matchCancellation = cancellation
         DispatchQueue.main.async {
             guard !cancellation.cancelled else { return }
@@ -2085,7 +2090,7 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func rejectUnreadyPhotoMatch(_ peer: TrustedPeer, cancellation: MatchCancellation, reason: String, message: String) {
+    private func rejectUnreadyPhotoMatch(_ peer: TrustedPeer, cancellation: CancellationFlag, reason: String, message: String) {
         queue.async {
             guard self.transportPeer?.id == peer.id, self.matchCancellation === cancellation else { return }
             self.matching = false
@@ -2096,7 +2101,7 @@ final class PullClient: ObservableObject {
     }
 
     private func runPhotoMatch(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,
-                              detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer, cancellation: MatchCancellation) {
+                              detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer, cancellation: CancellationFlag) {
         matchQueue.async {
             let found = index.match(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
                                     isCancelled: { cancellation.cancelled }) { [weak self] text in
@@ -2350,7 +2355,8 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func reportReceive(_ transfer: IncomingTransfer, received: Int, phase: ReceiveProgress.Phase) {
+    private func reportReceive(_ transfer: IncomingTransfer, received: Int, phase: ReceiveProgress.Phase,
+                               failure: String? = nil) {
         if phase == .receiving || phase == .saving, transfer.bytes > 0 {
             let got = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
             let all = ByteCountFormatter.string(fromByteCount: Int64(transfer.bytes), countStyle: .file)
@@ -2358,7 +2364,7 @@ final class PullClient: ObservableObject {
                                             amount: phase == .saving ? "Saving" : "\(got) of \(all)")
         }
         let progress = ReceiveProgress(transferID: transfer.id, name: transfer.name, bytes: transfer.bytes,
-                                       received: received, phase: phase)
+                                       received: received, phase: phase, failure: failure)
         DispatchQueue.main.async {
             var named = progress
             named.from = self.computerName
@@ -2369,6 +2375,8 @@ final class PullClient: ObservableObject {
     private func beginPush(_ transfer: IncomingTransfer, chunked: Bool) {
         guard let peer = transportPeer else { return }
         let operation = UUID()
+        let cancellation = CancellationFlag()
+        pushCancellation = cancellation
         let deadline = DispatchTime.now() + .seconds(120)
         incomingOperation = operation
         pushTransfer = transfer
@@ -2393,22 +2401,35 @@ final class PullClient: ObservableObject {
             } else if case .success(.staged(let staged)) = state, staged.offset > 0,
                let kept = try? FileHandle(forReadingFrom: staged.data) {
                 var left = staged.offset
-                while left > 0, let chunk = autoreleasepool(invoking: { try? kept.read(upToCount: min(left, 1 << 20)) }),
+                while left > 0, !cancellation.cancelled,
+                      let chunk = autoreleasepool(invoking: { try? kept.read(upToCount: min(left, 1 << 20)) }),
                       !chunk.isEmpty {
                     hasher.update(data: chunk)
                     left -= chunk.count
                 }
                 try? kept.close()
             }
-            self.queue.async {
+            self.queue.sync {
+                if cancellation.cancelled {
+                    if case .success(.staged(let staged)) = state {
+                        try? staged.handle.close()
+                        self.discardIncomingStage(staged)
+                    }
+                    if self.incomingOperation == operation {
+                        if case .success(.saved) = state { self.send("SAVED \(transfer.id)\n") }
+                        else { self.send("NO \(transfer.id)\n") }
+                        self.abortPush(discard: true)
+                    }
+                    return
+                }
                 guard self.transportPeer?.id == peer.id, self.incomingOperation == operation else {
                     if case .success(.staged(let staged)) = state { try? staged.handle.close() }
                     return
                 }
                 self.incomingHeartbeat?.cancel()
                 switch state {
-                case .failure:
-                    self.rejectPush(transfer, peer: peer)
+                case .failure(let error):
+                    self.rejectPush(transfer, peer: peer, error: error)
                 case .success(.saved):
                     self.send("SAVED \(transfer.id)\n")
                     self.abortPush()
@@ -2489,7 +2510,7 @@ final class PullClient: ObservableObject {
     }
 
     private func finishPush() {
-        guard let stage = pushStage, let transfer = pushTransfer, let peer = transportPeer,
+        guard let stage = pushStage, let transfer = pushTransfer, let peer = transportPeer, let cancellation = pushCancellation,
               let operation = incomingOperation else { return }
         if pushStopping {
             // A PC that didn't know STOP sent it all: don't save it.
@@ -2499,7 +2520,7 @@ final class PullClient: ObservableObject {
         }
         do { try stage.handle.synchronize(); try stage.handle.close() }
         catch {
-            rejectPush(transfer, peer: peer)
+            rejectPush(transfer, peer: peer, error: error)
             return
         }
         pushStage = nil
@@ -2512,17 +2533,12 @@ final class PullClient: ObservableObject {
         reportIncomingPending(transfer, operation: operation, peer: peer, deadline: .now() + .seconds(max(120, saving)))
         incomingQueue.async {
             let result = Result {
-                self.cancelledSavesLock.lock()
-                let cancelled = self.cancelledSaves.remove(transfer.id) != nil
-                self.cancelledSavesLock.unlock()
-                if cancelled {
-                    try? FileManager.default.removeItem(at: stage.data.deletingLastPathComponent())
-                    throw CancellationError()
-                }
+                if cancellation.cancelled { throw CancellationError() }
                 let saved: ReceivedFileStorage.SavedFile
                 let receipt: IncomingTransferStore.Receipt
                 if let intent = self.incomingStore.intent(for: stage),
                    let recovered = self.fileStorage.recover(intent, validates: { (try? Self.digest(of: $0)) == transfer.digest }) {
+                    if cancellation.cancelled { throw CancellationError() }
                     saved = recovered
                     receipt = try self.incomingStore.record(recovered.reference, from: peer.name, at: stage.receipt)
                     try? FileManager.default.removeItem(at: stage.data)
@@ -2536,8 +2552,10 @@ final class PullClient: ObservableObject {
                     saved = try self.fileStorage.save(stage.data, named: transfer.name,
                                                       planStage: self.incomingStore.planStaging,
                                                       clearStage: self.incomingStore.completeStaging, plan: { intent in
+                        if cancellation.cancelled { throw CancellationError() }
                         try self.incomingStore.plan(intent, at: stage)
                     }) { file in
+                        if cancellation.cancelled { throw CancellationError() }
                         committed = try self.incomingStore.record(file, from: peer.name, at: stage.receipt)
                     }
                     guard let committed else { throw CocoaError(.fileWriteUnknown) }
@@ -2546,16 +2564,13 @@ final class PullClient: ObservableObject {
                 self.importReceivedReceipt(receipt, at: stage.receipt)
                 return saved
             }
-            self.queue.async {
+            self.queue.sync {
                 let sameSession = self.transportPeer?.id == peer.id && self.incomingOperation == operation
                 switch result {
                 case .success(let saved):
                     // A cancel that came after it was saved is too late: it's kept.
-                    self.cancelledSavesLock.lock()
-                    self.cancelledSaves.remove(transfer.id)
-                    self.cancelledSavesLock.unlock()
-                    BackgroundSend.receiving.finish(success: true)
                     if sameSession {
+                        BackgroundSend.receiving.finish(success: true)
                         self.send("SAVED \(transfer.id)\n")
                         self.abortPush()
                     }
@@ -2563,36 +2578,43 @@ final class PullClient: ObservableObject {
                         if self.receiveProgress?.transferID == transfer.id { self.setReceiveProgress(nil) }
                     }
                     self.announce(saved)
-                case .failure(let error) where error is CancellationError:
+                case .failure where cancellation.cancelled:
                     // Cancelled while saving: nothing was kept.
+                    self.discardIncomingStage(stage)
                     if sameSession {
                         self.send("NO \(transfer.id)\n")
                         self.abortPush()
                     }
-                case .failure:
-                    if sameSession { self.rejectPush(transfer, peer: peer) }
+                case .failure(let error):
+                    if sameSession { self.rejectPush(transfer, peer: peer, error: error) }
                 }
             }
         }
     }
 
-    private func rejectPush(_ transfer: IncomingTransfer, peer: TrustedPeer) {
+    private func rejectPush(_ transfer: IncomingTransfer, peer: TrustedPeer, error: Error) {
+        DiagnosticLog.note("receive: unable to save \(transfer.name) (\(error.localizedDescription))")
         send("NO \(transfer.id)\n")
-        reportReceive(transfer, received: transfer.bytes - pushLeft, phase: .failed)
+        reportReceive(transfer, received: transfer.bytes - pushLeft, phase: .failed, failure: error.localizedDescription)
         abortPush()
         DispatchQueue.main.async {
             guard self.fileSendPeer?.id == peer.id else { return }
-            self.status = "Unable to save \(transfer.name). Check available storage and try again."
+            self.status = "Unable to save \(transfer.name). \(error.localizedDescription)"
         }
+    }
+
+    private func discardIncomingStage(_ stage: IncomingTransferStore.Stage) {
+        do { try FileManager.default.removeItem(at: stage.data.deletingLastPathComponent()) }
+        catch { DiagnosticLog.note("receive: could not remove canceled transfer (\(error.localizedDescription))") }
     }
 
     /// `discard` deletes what arrived (a cancel); otherwise it's kept for
     /// the PC to continue (a failure).
     private func abortPush(discard: Bool = false, pausing: Bool = false) {
+        if discard { pushCancellation?.cancel() }
         try? pushStage?.handle.close()
-        if discard, let stage = pushStage {
-            try? FileManager.default.removeItem(at: stage.data.deletingLastPathComponent())
-        }
+        if discard, let stage = pushStage { discardIncomingStage(stage) }
+        pushCancellation = nil
         pushStage = nil
         pushHasher = nil
         pushTransfer = nil

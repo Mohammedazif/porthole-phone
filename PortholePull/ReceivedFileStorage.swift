@@ -91,7 +91,7 @@ enum ReceivedFileWriter {
         !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
-    static func save(_ source: URL, named name: String, in folder: URL,
+    static func save(_ source: URL, named name: String, in folder: URL, cloneSource: Bool = false,
                      willStage: ((UUID, UUID) throws -> Void)? = nil,
                      didRemoveStage: ((UUID) -> Void)? = nil,
                      willPublish: ((URL, URL) throws -> Void)? = nil) throws -> URL {
@@ -116,7 +116,16 @@ enum ReceivedFileWriter {
         }
         try Data().write(to: stagingMarker(owner, in: temporary), options: .withoutOverwriting)
         let staging = temporary.appendingPathComponent("body")
-        try manager.copyItem(at: source, to: staging)
+        // APFS clones keep a separate file identity without allocating all of
+        // the incoming data again during publication.
+        #if canImport(Darwin)
+        let cloned = cloneSource && clonefile(source.path, staging.path, UInt32(CLONE_NOFOLLOW)) == 0
+        #else
+        let cloned = false
+        #endif
+        if !cloned {
+            try manager.copyItem(at: source, to: staging)
+        }
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         for number in 1...10_000 {
@@ -308,7 +317,7 @@ final class ReceivedFileStorage {
         var intent: PublicationIntent?
         let url: URL
         do {
-            url = try ReceivedFileWriter.save(source, named: name, in: folder, willStage: { id, token in
+            url = try ReceivedFileWriter.save(source, named: name, in: folder, cloneSource: bookmark == nil, willStage: { id, token in
                 try planStage?(StagingIntent(id: id, bookmark: bookmark, token: token,
                                              usesDocumentsRoot: bookmark == nil ? true : nil))
             }, didRemoveStage: clearStage) { staged, destination in
@@ -438,6 +447,8 @@ final class ReceivedFileStorage {
                 }
             } catch let failure as ReceiptFailure {
                 throw failure.cause
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // Keep the received data even if the provider or permission disappeared.
                 // The notice and history use the actual fallback location.

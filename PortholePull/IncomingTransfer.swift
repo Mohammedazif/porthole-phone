@@ -159,7 +159,8 @@ struct IncomingTransferStore {
         for candidate in try transferDirectories() where candidate != active {
             let receipt = candidate.appendingPathComponent("saved.json")
             let saved = manager.fileExists(atPath: receipt.path)
-            let recentFile = saved ? receipt : candidate.appendingPathComponent("body")
+            let body = candidate.appendingPathComponent("body")
+            let recentFile = saved ? receipt : body
             let updated = modified(recentFile)
             let imported = saved ? modified(importedMarker(for: receipt)) : nil
             let newest = imported.map { max($0, updated ?? .distantPast) } ?? updated
@@ -179,7 +180,8 @@ struct IncomingTransferStore {
             }
             if !saved, let existing = loadManifest(candidate.appendingPathComponent("manifest.json")),
                (1...Int(TransferStaging.maxFileBytes)).contains(existing.bytes) {
-                reserved += Int64(existing.bytes)
+                let written = (try? body.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                reserved += Int64(max(0, existing.bytes - written))
                 count += 1
             }
         }

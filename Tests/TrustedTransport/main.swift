@@ -229,4 +229,14 @@ require(!FileManager.default.fileExists(atPath: activeFolder.path), "Releasing a
 try otherBatch.reserve(1)
 try otherBatch.discard()
 
+var drafts = try (1...8).map { _ in try outbound.makeBatch(for: firstPeer) }
+do {
+    _ = try outbound.makeBatch(for: firstPeer)
+    require(false, "The ninth pending send should hit the batch limit")
+} catch TransferStaging.Failure.pendingBatchLimit { }
+try drafts.removeLast().discard()
+let freedSlot = try outbound.makeBatch(for: firstPeer)
+try freedSlot.discard()
+for draft in drafts { try draft.discard() }
+
 print("Trusted transport and incoming receipt tests passed")
