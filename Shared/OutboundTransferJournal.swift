@@ -130,6 +130,11 @@ struct OutboundTransferJournal {
             try journal.receipts.record(receipt)
         }
 
+        func markInterrupted() {
+            let manifest = folder.appendingPathComponent("batch.json")
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: manifest.path)
+        }
+
         func discardSentCopy(_ file: OutboundTransferManifest.File, index: Int) {
             guard file.sent, file.isStaged else { return }
             // Acknowledged items are never opened again when a batch resumes.
@@ -199,6 +204,35 @@ struct OutboundTransferJournal {
                 return queued.pendingCount > 0 ? queued : nil
             }
         }) ?? []
+    }
+
+    /// A rejected or missing manifest can leave real data behind. The batch
+    /// lease keeps a send still being prepared in Share out of this cleanup.
+    func unlistedSends(discard: Bool = false) throws -> (count: Int, bytes: Int64) {
+        guard manager.fileExists(atPath: directory.path) else { return (0, 0) }
+        return try withCatalog {
+            var count = 0
+            var bytes: Int64 = 0
+            for (id, folder) in try batches() {
+                guard let batch = Batch(folder: folder, id: id, journal: self), batch.load() == nil else { continue }
+                bytes += stagedBytes(in: folder)
+                if discard { try batch.discard() }
+                count += 1
+            }
+            return (count, bytes)
+        }
+    }
+
+    private func stagedBytes(in folder: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        guard let contents = manager.enumerator(at: folder, includingPropertiesForKeys: Array(keys)) else { return 0 }
+        var bytes: Int64 = 0
+        for case let url as URL in contents {
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            bytes += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return bytes
     }
 
     func openPending(for peer: TrustedPeer, id selected: UUID? = nil) -> (Batch, OutboundTransferManifest)? {
@@ -370,7 +404,7 @@ struct OutboundTransferJournal {
     }
 
     private func expired(_ url: URL) -> Bool {
-        modified(at: url) < Date().addingTimeInterval(-7 * 86_400)
+        modified(at: url) < Date().addingTimeInterval(-TransferStaging.resumeLifetime)
     }
 
     private func batches() throws -> [(UUID, URL)] {

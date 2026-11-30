@@ -6,7 +6,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "82"
+    CURRENT_PROJECT_VERSION: "83"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     GENERATE_INFOPLIST_FILE: "NO"
@@ -19,7 +19,7 @@ targets:
     platform: iOS
     sources:
       - path: PortholePull
-        excludes: [PrivacyInfo.xcprivacy, Porthole.entitlements, Porthole-DeviceName.entitlements]
+        excludes: [PrivacyInfo.xcprivacy, Porthole.entitlements, Porthole-DeviceName.entitlements, Porthole-APNs.entitlements]
       - path: PortholePull/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Shared
@@ -30,6 +30,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.porthole.pull
         INFOPLIST_FILE: PortholePull/Info.plist
         PORTHOLE_DEVICE_NAME_ENTITLEMENTS_SUFFIX: ""
+        PORTHOLE_APNS_ENVIRONMENT: development
         CODE_SIGN_ENTITLEMENTS: PortholePull/Porthole$(PORTHOLE_DEVICE_NAME_ENTITLEMENTS_SUFFIX).entitlements
         # The Porthole brand mark (branding/porthole in the PC repo), light and dark.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

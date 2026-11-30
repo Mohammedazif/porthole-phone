@@ -6,6 +6,7 @@ import CryptoKit
 /// Copies picker items into a private snapshot, without reading a whole item into memory.
 enum TransferStaging {
     static let maxItems = 500
+    static let resumeLifetime: TimeInterval = 6 * 60 * 60
     /// No practical size limit: free space on each side is what counts.
     /// The PC accepts the same (PH_TRANSFER_MAX_BYTES).
     static let maxFileBytes: Int64 = 1 << 40   // 1 TiB

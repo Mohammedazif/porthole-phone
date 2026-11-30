@@ -86,14 +86,26 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // The in-app glass arrival banner is the foreground presentation.
-        completionHandler(PhoneNotice.enabled ? [.list] : [])
+        let offer = notification.request.content.categoryIdentifier == RemoteFileAlerts.category
+        completionHandler(PhoneNotice.enabled ? (offer ? [.banner, .list] : [.list]) : [])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        let request = response.notification.request
+        let payload = request.content.userInfo
+        if request.content.categoryIdentifier == RemoteFileAlerts.category,
+           request.trigger is UNPushNotificationTrigger,
+           [UNNotificationDefaultActionIdentifier, RemoteFileAlerts.accept].contains(response.actionIdentifier),
+           let fingerprint = payload["pc"] as? String, TrustedPeer.isChannelTicket(fingerprint) {
+            DispatchQueue.main.async {
+                RemoteFileAlerts.didOpen(fingerprint)
+                completionHandler()
+            }
+            return
+        }
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
-        let payload = response.notification.request.content.userInfo
         if let action = (payload[SendNotice.key] as? String).flatMap(SendNotice.Action.init(rawValue:)) {
             DispatchQueue.main.async {
                 Self.pendingSendAction = action
@@ -212,6 +224,7 @@ final class PullClient: ObservableObject {
     private var hasReceivedFiles = UserDefaults.standard.bool(forKey: "porthole.hasReceivedFiles")
     @Published var activityMessage = ""
     @Published var storageMessage = ""
+    @Published private(set) var cacheMessage = ""
     @Published private(set) var clearingCache = false
     @Published private(set) var unfinishedReceiveBytes: Int64 = 0
     @Published private(set) var clipboardHistoryEnabled = UserDefaults.standard.bool(forKey: "porthole.clipboardHistory")
@@ -235,6 +248,7 @@ final class PullClient: ObservableObject {
     private var connection: NWConnection?
     private var buffer = Data()
     private var greeted = false
+    private var remoteAlertsReady = false
     private var transportPeer: TrustedPeer?
     private var handshakeTimer: DispatchWorkItem?
     private var waitingForLocalNetwork = false
@@ -384,6 +398,14 @@ final class PullClient: ObservableObject {
     }
 
     func savedPCName(_ pc: SavedPC) -> String { savedPCRegistry.displayName(of: pc) }
+
+    func openRemoteFileAlert(from fingerprint: String) {
+        if (requestedPeer ?? savedPeer())?.fingerprint == fingerprint {
+            if !linked { connectSavedPC() }
+        } else if let pc = savedPCs.first(where: { $0.peer.fingerprint == fingerprint }) {
+            selectPC(pc.id)
+        }
+    }
 
     /// Makes a saved PC the one for screen sharing, clipboard and Bluetooth
     /// verification, and connects to it. Files to other PCs are unaffected.
@@ -931,10 +953,10 @@ final class PullClient: ObservableObject {
         }
     }
 
-    func clearCache() {
+    func clearCache(completion: @escaping () -> Void) {
         guard !clearingCache else { return }
         clearingCache = true
-        storageMessage = ""
+        cacheMessage = ""
         let photoIndex = index
         fileQueue.async {
             var cleared = true
@@ -954,7 +976,8 @@ final class PullClient: ObservableObject {
                     DispatchQueue.main.async {
                         self.clearingCache = false
                         self.unfinishedReceiveBytes = unfinished
-                        self.storageMessage = result ? "Cache cleared." : "Some cached files couldn’t be cleared. Try again."
+                        self.cacheMessage = result ? "Cache cleared." : "Some cached files couldn’t be cleared. Try again."
+                        completion()
                     }
                 }
             }
@@ -962,16 +985,20 @@ final class PullClient: ObservableObject {
     }
 
     func refreshUnfinishedReceives() {
-        incomingQueue.async {
-            let bytes = self.incomingStore.unfinishedBytes()
-            DispatchQueue.main.async { self.unfinishedReceiveBytes = bytes }
+        queue.async {
+            let receiving = self.incomingOperation != nil
+            self.incomingQueue.async {
+                if !receiving { self.incomingStore.reclaimExpired() }
+                let bytes = self.incomingStore.unfinishedBytes()
+                DispatchQueue.main.async { self.unfinishedReceiveBytes = bytes }
+            }
         }
     }
 
     func discardUnfinishedReceives() {
         queue.async {
             guard self.incomingOperation == nil else {
-                DispatchQueue.main.async { self.storageMessage = "Wait for the current receive to finish." }
+                DispatchQueue.main.async { self.cacheMessage = "Wait for the current receive to finish." }
                 return
             }
             self.pausedPush = nil
@@ -986,7 +1013,7 @@ final class PullClient: ObservableObject {
                 let bytes = self.incomingStore.unfinishedBytes()
                 DispatchQueue.main.async {
                     self.unfinishedReceiveBytes = bytes
-                    self.storageMessage = message
+                    self.cacheMessage = message
                 }
             }
         }
@@ -1105,6 +1132,7 @@ final class PullClient: ObservableObject {
         center.getNotificationSettings { settings in
             DispatchQueue.main.async {
                 self.notificationAuthorization = settings.authorizationStatus
+                self.publishRemotePushAddress()
                 guard promptIfNeeded, self.foreground, self.fileNotificationsEnabled,
                       settings.authorizationStatus == .notDetermined else { return }
                 self.requestNotificationPermission()
@@ -1123,6 +1151,25 @@ final class PullClient: ObservableObject {
             }
         } else {
             PhoneNotice.removePreviousFileAlerts()
+            publishRemotePushAddress()
+        }
+    }
+
+    func publishRemotePushAddress() {
+        guard let peer = fileSendPeer else { return }
+        let allowed = fileNotificationsEnabled &&
+            (notificationAuthorization == .authorized || notificationAuthorization == .provisional ||
+             notificationAuthorization == .ephemeral)
+        let address = RemoteFileAlerts.address
+        queue.async {
+            guard self.remoteAlertsReady, self.pairingCommitted, self.transportPeer?.id == peer.id else { return }
+            if !allowed {
+                self.send("APNS NONE\n")
+            } else if let address, let bundleID = Bundle.main.bundleIdentifier {
+                self.send("APNS \(bundleID) \(address)\n")
+            } else {
+                DispatchQueue.main.async { RemoteFileAlerts.requestAddress() }
+            }
         }
     }
 
@@ -1367,6 +1414,7 @@ final class PullClient: ObservableObject {
         sendingOriginal = false
         deferredLines.removeAll()
         greeted = false
+        remoteAlertsReady = false
         syncReady = false
         soundReady = false
         volumeReady = false
@@ -1877,7 +1925,7 @@ final class PullClient: ObservableObject {
             self.refreshNotificationPermission(promptIfNeeded: true)
         }
         if peer.resumable { send("FILES 2\nFILES 3\nQUEUE 1\n") }
-        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\n")
+        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\nAPNS?\n")
         let capabilities = pendingPairingCapabilities
         pendingPairingCapabilities.removeAll()
         for capability in capabilities { handle(capability) }
@@ -1911,6 +1959,11 @@ final class PullClient: ObservableObject {
                !pendingPairingCapabilities.contains(line) {
                 pendingPairingCapabilities.append(line)
             }
+            return
+        }
+        if line == "APNS READY" {
+            remoteAlertsReady = true
+            DispatchQueue.main.async { self.publishRemotePushAddress() }
             return
         }
         if line.hasPrefix("SHAREKEY ") {
@@ -3011,7 +3064,9 @@ final class PullClient: ObservableObject {
         let delay = min(2 << min(reconnectAttempt, 3), 15)
         reconnectAttempt += 1
         if reconnectAttempt <= 3 || reconnectAttempt % 20 == 0 {
-            DiagnosticLog.note("reconnect: try \(reconnectAttempt) in \(delay) s (\(foreground ? "open" : "in the background, silent audio \(backgroundAudio?.requested == true ? "on" : "off")"))")
+            let state = foreground ? "open" : backgroundAudio?.running == true
+                ? "in background, audio session running" : "in background, audio session unavailable"
+            DiagnosticLog.note("reconnect: try \(reconnectAttempt) in \(delay) s (\(state))")
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.requestedPeer?.id == peer.id else { return }

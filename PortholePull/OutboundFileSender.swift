@@ -48,6 +48,7 @@ final class OutboundFileSender: ObservableObject {
     @Published private(set) var message = ""
     @Published private(set) var pendingCount = 0
     @Published private(set) var pendingBatches: [OutboundTransferManifest] = []
+    @Published private(set) var unlistedSends: (count: Int, bytes: Int64) = (0, 0)
     /// The item being sent, how far into it, and the whole send in bytes.
     @Published private(set) var activeItemID: UUID?
     @Published private(set) var activeFraction: Double = 0
@@ -308,13 +309,36 @@ final class OutboundFileSender: ObservableObject {
     }
 
     private func publishPending() {
-        let pending = Self.storageContainers.flatMap { OutboundTransferJournal(container: $0).pendingBatches() }
+        let journals = Self.storageContainers.map(OutboundTransferJournal.init(container:))
+        for journal in journals { journal.reclaimExpired() }
+        let pending = journals.flatMap { $0.pendingBatches() }
+        let unlisted = journals.compactMap { try? $0.unlistedSends() }.reduce((count: 0, bytes: Int64(0))) {
+            (count: $0.count + $1.count, bytes: $0.bytes + $1.bytes)
+        }
         let count = verifiedPeer.map { peer in
             pending.filter { $0.destination.samePairing(as: peer) }.reduce(0) { $0 + $1.pendingCount }
         } ?? 0
         DispatchQueue.main.async {
             self.pendingBatches = pending
             self.pendingCount = count
+            self.unlistedSends = unlisted
+        }
+    }
+
+    func discardUnlistedSends(completion: @escaping (String) -> Void) {
+        queue.async {
+            var removed = 0
+            var failed = false
+            for container in Self.storageContainers {
+                do { removed += try OutboundTransferJournal(container: container).unlistedSends(discard: true).count }
+                catch { failed = true }
+            }
+            let message: String
+            if failed { message = "Some send storage couldn’t be cleared. Close Share and try again." }
+            else if removed > 0 { message = "Unlisted sends cleared." }
+            else { message = "No unlisted sends to clear." }
+            self.publishPending()
+            DispatchQueue.main.async { completion(message) }
         }
     }
 
@@ -791,6 +815,7 @@ final class OutboundFileSender: ObservableObject {
     }
 
     private func stopConnection() {
+        if link != nil, (manifest?.pendingCount ?? 0) > 0 { journalBatch?.markInterrupted() }
         generation = UUID()
         timer?.cancel(); timer = nil
         link?.cancel(); link = nil

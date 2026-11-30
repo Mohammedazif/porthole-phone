@@ -69,6 +69,13 @@ struct IncomingTransferStore {
         let receipt = directory.appendingPathComponent("saved.json")
         let partial = directory.appendingPathComponent("body")
         let (reserved, count) = try reclaim(skipping: directory)
+        if manager.fileExists(atPath: directory.path),
+           !manager.fileExists(atPath: receipt.path),
+           !manager.fileExists(atPath: directory.appendingPathComponent("intent.json").path),
+           let lastWrite = modified(partial) ?? modified(directory),
+           Date().timeIntervalSince(lastWrite) >= TransferStaging.resumeLifetime {
+            try manager.removeItem(at: directory)
+        }
         if manager.fileExists(atPath: directory.path) {
             guard loadManifest(manifest) == transfer else { throw CocoaError(.fileReadCorruptFile) }
             if manager.fileExists(atPath: receipt.path) {
@@ -192,11 +199,11 @@ struct IncomingTransferStore {
                 // history. A current receipt may still need to be imported.
                 canExpire = (try? JSONDecoder().decode(ReceivedFileReference.self, from: readJournal(receipt))) != nil
             } else {
-                canExpire = true
+                canExpire = saved || !manager.fileExists(atPath: candidate.appendingPathComponent("intent.json").path)
             }
             if canExpire,
                let change = newest ?? modified(candidate),
-               change < now.addingTimeInterval(saved ? -7 * 86400 : -86400) {
+               change < now.addingTimeInterval(saved ? -7 * 86400 : -TransferStaging.resumeLifetime) {
                 try? manager.removeItem(at: candidate)
                 if !manager.fileExists(atPath: candidate.path) { continue }
             }

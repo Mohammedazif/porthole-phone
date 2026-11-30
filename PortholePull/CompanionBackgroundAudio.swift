@@ -12,6 +12,7 @@ final class CompanionBackgroundAudio {
     private var starting = false
     private var interrupted = false
     private var sessionActive = false
+    var running: Bool { sessionActive && engine.isRunning && player.isPlaying }
 
     init?() {
         let frames: AVAudioFrameCount = 8_000

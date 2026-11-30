@@ -1447,6 +1447,7 @@ private final class ShareTransfer {
     }
 
     private func disconnect() {
+        if connection != nil, (manifest?.pendingCount ?? 0) > 0 { journalBatch?.markInterrupted() }
         savedPCSearch?.cancel()
         savedPCSearch = nil
         deadline?.cancel(); deadline = nil

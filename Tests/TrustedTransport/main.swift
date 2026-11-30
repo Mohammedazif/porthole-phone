@@ -124,6 +124,20 @@ require(store.unfinishedBytes() >= 7, "Storage includes what an unfinished recei
 try store.discardUnfinished()
 require(!FileManager.default.fileExists(atPath: elsewhere.data.path), "Discard removes the hidden partial body")
 require(FileManager.default.fileExists(atPath: resumed.receipt.path), "Discard keeps completed receipts")
+guard case .staged(let expiredPartial) = try store.prepare(transfer, profile: otherPin) else {
+    fatalError("Discarded receive must start from the beginning")
+}
+try expiredPartial.handle.write(contentsOf: Data("partial".utf8))
+try expiredPartial.handle.close()
+try FileManager.default.setAttributes(
+    [.modificationDate: Date().addingTimeInterval(-TransferStaging.resumeLifetime - 60)],
+    ofItemAtPath: expiredPartial.data.path
+)
+guard case .staged(let restarted) = try store.prepare(transfer, profile: otherPin) else {
+    fatalError("An expired receive must restart")
+}
+require(restarted.offset == 0, "Retry after the resume window starts from the beginning")
+try restarted.handle.close()
 
 let folder = root.appendingPathComponent("saved", isDirectory: true)
 let storage = ReceivedFileStorage(defaultFolder: folder, previewFolder: root.appendingPathComponent("previews"))
@@ -184,7 +198,7 @@ try old!.reserve(10)
 try old!.save(OutboundTransferManifest(id: old!.id, destination: firstPeer.remembered, files: batch.files))
 let oldFolder = old!.folder
 old = nil
-try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-8 * 86_400)],
+try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-TransferStaging.resumeLifetime - 60)],
                                       ofItemAtPath: oldFolder.appendingPathComponent("batch.json").path)
 require(outbound.openPending(for: firstPeer) == nil, "Expired batches cannot be reopened")
 outbound.reclaimExpired()
@@ -214,6 +228,27 @@ if let (batch, manifest) = outbound.openPending(for: firstPeer, id: mixedID) {
     try batch.save(manifest)
     try batch.discard()
 } else { fatalError("Cleanup must leave the pending send resumable") }
+
+var unreadable: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
+let savedUnreadable = unreadable!.folder
+let unreadableBody = unreadable!.itemURL(named: "Copy.mov", index: 0)
+try FileManager.default.createDirectory(at: unreadableBody.deletingLastPathComponent(), withIntermediateDirectories: true)
+try Data(repeating: 0, count: 256).write(to: unreadableBody)
+try Data("Invalid metadata".utf8).write(to: savedUnreadable.appendingPathComponent("batch.json"))
+require(try outbound.unlistedSends(discard: true).count == 0, "Unlisted cleanup skips active batches")
+unreadable = nil
+var resumable: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
+try resumable!.reserve(10)
+try resumable!.save(.init(id: resumable!.id, destination: firstPeer.remembered, files: batch.files, version: 3))
+let resumableID = resumable!.id
+resumable = nil
+let orphanStorage = try outbound.unlistedSends()
+require(orphanStorage.count == 1 && orphanStorage.bytes >= 256, "Report storage even when a batch cannot be listed")
+require(try outbound.unlistedSends(discard: true).count == 1, "Explicit cleanup finds the unlisted batch")
+require(!FileManager.default.fileExists(atPath: savedUnreadable.path), "Clear unlisted storage deletes the orphaned copy")
+if let (valid, _) = outbound.openPending(for: firstPeer, id: resumableID) {
+    try valid.discard()
+} else { fatalError("Clear unlisted storage must keep resumable sends") }
 
 var interruptedSend: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
 let providerItem = OutboundTransferManifest.File(id: UUID(), name: "File-20261123-090011-1.jpg", bytes: 10,

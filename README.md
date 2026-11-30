@@ -45,6 +45,12 @@ For a device install, select the same Apple Developer team under Signing & Capab
 
 For a direct iLoader install, use the unsigned `porthole-iloader-*.ipa` from the separate Actions artifact. Keep the Broadcast, Share, and Widgets extensions when installing. This package uses the single App Group registered by iLoader for the app and its extensions. Open Porthole once before adding the Home Screen or Lock Screen widget. Connect to the PC before testing screen sharing or Share from Files. The Xcode-provisioned package uses a separate App Group for widget snapshots. [iLoader releases](https://github.com/nab138/iloader/releases)
 
+### Sign an iPhone build for file-offer alerts
+
+Enable Push Notifications for the app's App ID on an enrolled Apple Developer team. For the **PortholePull app target** only, set `CODE_SIGN_ENTITLEMENTS` to `PortholePull/Porthole-APNs.entitlements`. Keep the existing App Group settings and set `PORTHOLE_APNS_ENVIRONMENT` to match the profile, usually `development` for a development install and `production` for distribution. The standard unsigned and free iLoader packages still support local notifications.
+
+Allow File notifications, then open the signed app and connect to the paired PC once. The Windows build needs the same bundle ID and APNs environment and a key allowed to send to that App ID. Tap the file-offer alert to open the paired Porthole connection. [Apple's APNs registration guide](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)
+
 Run `bash scripts/test-settings.sh` with Swift for the portable checks. A signed device install and end-to-end checks against the matching PC build are required before distribution. See the [native validation checklist](NATIVE-VALIDATION.md).
 
 The desktop project is [Porthole](https://github.com/Mohammedazif/porthole). This app is GPL-3.0.

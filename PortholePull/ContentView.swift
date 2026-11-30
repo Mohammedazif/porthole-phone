@@ -88,6 +88,10 @@ struct ContentView: View {
     @State private var renameDraft = ""
     @State private var forgettingPC: SavedPC?
     @State private var discardingSend: OutboundTransferManifest?
+    @State private var showingPendingSends = false
+    @State private var confirmingUnlistedSendCleanup = false
+    @State private var clearingUnlistedSends = false
+    @State private var unlistedSendMessage = ""
     @State private var confirmingDiscardReceives = false
 
     private var visibleUnreadRecordIDs: Set<UUID> {
@@ -161,6 +165,7 @@ struct ContentView: View {
             refreshBroadcast()
             openPendingNotice()
             handleSendNotice()
+            openRemoteFileAlert()
             takeShareHandoff()
             presentNextSheet()
         }
@@ -177,6 +182,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 client.cameForward()
+                openRemoteFileAlert()
                 fileSender.refreshPending(for: client.fileSendPeer)
                 index.refreshAuthorization()
                 // With access already given, the saved index is ready at once
@@ -302,6 +308,12 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .portholeSendNotice)) { _ in
             handleSendNotice()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RemoteFileAlerts.addressChanged)) { _ in
+            client.publishRemotePushAddress()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RemoteFileAlerts.opened)) { _ in
+            if scenePhase == .active { openRemoteFileAlert() }
         }
         .safeAreaInset(edge: .top) {
             if let arrival = client.arrival {
@@ -530,6 +542,12 @@ struct ContentView: View {
 
     private func openPendingNotice() {
         for reference in NoticeDelegate.takePendingFiles() { openReceived(reference) }
+    }
+
+    private func openRemoteFileAlert() {
+        if let fingerprint = RemoteFileAlerts.takeOpenedPC() {
+            client.openRemoteFileAlert(from: fingerprint)
+        }
     }
 
     private func openReceived(_ reference: ReceivedFileReference) {
@@ -1453,36 +1471,13 @@ struct ContentView: View {
                 if client.usesCustomSaveFolder {
                     Button("Use default folder") { client.resetSaveFolder() }
                 }
-                Button("Clear cache", systemImage: "trash") {
-                    client.clearCache()
-                    fileSender.refreshPending(for: client.fileSendPeer)
-                }
-                .disabled(client.clearingCache)
-                if client.unfinishedReceiveBytes > 0 {
-                    Button {
-                        confirmingDiscardReceives = true
-                    } label: {
-                        LabeledContent {
-                            Text(ByteCountFormatter.string(fromByteCount: client.unfinishedReceiveBytes, countStyle: .file))
-                        } label: {
-                            Label("Unfinished receives", systemImage: "arrow.down.circle")
-                        }
-                    }
+                NavigationLink {
+                    transferStorage
+                } label: {
+                    Label("Manage storage", systemImage: "internaldrive")
                 }
                 if !client.storageMessage.isEmpty {
                     Text(client.storageMessage).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-
-            Section {
-                NavigationLink {
-                    pendingSends
-                } label: {
-                    LabeledContent {
-                        if !fileSender.pendingBatches.isEmpty { Text("\(fileSender.pendingBatches.count)") }
-                    } label: {
-                        Label("Pending sends", systemImage: "arrow.up.circle")
-                    }
                 }
             }
 
@@ -1559,7 +1554,68 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .background(phoneBackground)
         .navigationTitle("Settings")
-        .task { client.refreshUnfinishedReceives() }
+    }
+
+    private var transferStorage: some View {
+        let showsSends = !fileSender.pendingBatches.isEmpty || fileSender.unlistedSends.count > 0
+        List {
+            Section {
+                Button("Clear cache", systemImage: "trash") {
+                    client.clearCache {
+                        fileSender.refreshPending(for: client.fileSendPeer)
+                    }
+                }
+                .disabled(client.clearingCache)
+                if client.unfinishedReceiveBytes > 0 {
+                    Button {
+                        confirmingDiscardReceives = true
+                    } label: {
+                        LabeledContent {
+                            Text(ByteCountFormatter.string(fromByteCount: client.unfinishedReceiveBytes, countStyle: .file))
+                        } label: {
+                            Label("Unfinished receives", systemImage: "arrow.down.circle")
+                        }
+                    }
+                }
+                if !client.cacheMessage.isEmpty {
+                    Text(client.cacheMessage).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Cache")
+            } footer: {
+                if !showsSends, client.unfinishedReceiveBytes > 0 {
+                    Text("Interrupted transfers can resume for up to 6 hours. After that, send the file again.")
+                }
+            }
+
+            if showsSends {
+                Section {
+                    Button {
+                        showingPendingSends = true
+                    } label: {
+                        LabeledContent {
+                            if !fileSender.pendingBatches.isEmpty { Text("\(fileSender.pendingBatches.count)") }
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        } label: {
+                            Label("Pending sends", systemImage: "arrow.up.circle")
+                        }
+                    }
+                } footer: {
+                    Text("Interrupted transfers can resume for up to 6 hours. After that, send the file again.")
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(phoneBackground)
+        .navigationTitle("Manage storage")
+        .navigationDestination(isPresented: $showingPendingSends) { pendingSends }
+        .task {
+            client.refreshUnfinishedReceives()
+            fileSender.refreshPending(for: client.fileSendPeer)
+        }
         .confirmationDialog("Discard unfinished receives?", isPresented: $confirmingDiscardReceives,
                             titleVisibility: .visible) {
             Button("Discard unfinished receives", role: .destructive) { client.discardUnfinishedReceives() }
@@ -1570,7 +1626,7 @@ struct ContentView: View {
 
     private var pendingSends: some View {
         List {
-            if fileSender.pendingBatches.isEmpty {
+            if fileSender.pendingBatches.isEmpty, fileSender.unlistedSends.count == 0 {
                 ContentUnavailableView("No pending sends", systemImage: "arrow.up.circle")
             }
             ForEach(fileSender.pendingBatches, id: \.id) { batch in
@@ -1597,9 +1653,43 @@ struct ContentView: View {
                     .buttonStyle(.borderless)
                 }
             }
+            if fileSender.unlistedSends.count > 0 || !unlistedSendMessage.isEmpty {
+                Section {
+                    if fileSender.unlistedSends.count > 0 {
+                        Button(role: .destructive) {
+                            confirmingUnlistedSendCleanup = true
+                        } label: {
+                            Label("Clear unlisted sends", systemImage: "trash")
+                        }
+                        .disabled(clearingUnlistedSends || fileSender.phase == .sending || fileSender.phase == .preparing)
+                        .confirmationDialog("Clear unlisted sends?", isPresented: $confirmingUnlistedSendCleanup,
+                                            titleVisibility: .visible) {
+                            Button("Clear unlisted sends", role: .destructive) {
+                                clearingUnlistedSends = true
+                                fileSender.discardUnlistedSends { message in
+                                    clearingUnlistedSends = false
+                                    unlistedSendMessage = message
+                                }
+                            }
+                        } message: {
+                            Text("This removes temporary copies for sends that Porthole couldn’t open. Listed transfers can still resume.")
+                        }
+                    }
+                } footer: {
+                    if !unlistedSendMessage.isEmpty {
+                        Text(unlistedSendMessage)
+                    } else {
+                        let size = ByteCountFormatter.string(fromByteCount: fileSender.unlistedSends.bytes, countStyle: .file)
+                        Text("\(size) stored in sends that Porthole couldn’t open.")
+                    }
+                }
+            }
         }
         .navigationTitle("Pending sends")
-        .task { fileSender.refreshPending(for: client.fileSendPeer) }
+        .task {
+            unlistedSendMessage = ""
+            fileSender.refreshPending(for: client.fileSendPeer)
+        }
         .confirmationDialog("Discard this transfer?", isPresented: Binding(
             get: { discardingSend != nil }, set: { if !$0 { discardingSend = nil } }
         ), titleVisibility: .visible, presenting: discardingSend) { batch in

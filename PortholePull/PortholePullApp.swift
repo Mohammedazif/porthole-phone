@@ -19,12 +19,14 @@ enum PhoneAppearance: String, CaseIterable {
 
 @main
 struct PortholePullApp: App {
+    @UIApplicationDelegateAdaptor(RemoteFileAlertRegistration.self) private var remoteFileAlerts
     @AppStorage(PhoneAppearance.preferenceKey) private var appearance: PhoneAppearance = .system
 
     init() {
         // Install before the first view appears so a cold-launch notification
         // tap can queue its file reference for ContentView to open.
         UNUserNotificationCenter.current().delegate = NoticeDelegate.shared
+        RemoteFileAlerts.configure()
     }
 
     var body: some Scene {
