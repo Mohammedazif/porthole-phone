@@ -7,20 +7,24 @@ import UIKit
 /// frame, a document's first page. Nil when iOS has none; Porthole then
 /// shows its file-type icon.
 enum TransferThumbnail {
-    static func image(for source: TransferSource, url: URL, side: CGFloat) async -> UIImage? {
+    static func image(for source: TransferSource, url: URL? = nil, side: CGFloat,
+                      allowDownload: Bool = true) async -> UIImage? {
         let size = CGSize(width: side, height: side)
         switch source {
         case .photo(let identifier, _):
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return nil }
-            return await photo(asset, size: size)
+            return await photo(asset, size: size, allowDownload: allowDownload)
         case .file(let bookmark):
             var stale = false
             guard let original = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil,
                                           bookmarkDataIsStale: &stale) else { return nil }
             let scoped = original.startAccessingSecurityScopedResource()
             defer { if scoped { original.stopAccessingSecurityScopedResource() } }
+            if !allowDownload, let values = try? original.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+               values.isUbiquitousItem == true, values.ubiquitousItemDownloadingStatus != .current { return nil }
             return await file(original, size: size)
         case .staged:
+            guard let url else { return nil }
             return await file(url, size: size)
         }
     }
@@ -39,11 +43,11 @@ enum TransferThumbnail {
         return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
     }
 
-    private static func photo(_ asset: PHAsset, size: CGSize) async -> UIImage? {
+    private static func photo(_ asset: PHAsset, size: CGSize, allowDownload: Bool) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.resizeMode = .fast
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowDownload
         let scale = UIScreen.main.scale
         let target = CGSize(width: size.width * scale, height: size.height * scale)
         return await withCheckedContinuation { continuation in
@@ -55,9 +59,10 @@ enum TransferThumbnail {
     }
 
     /// A small JPEG for a notification's attachment.
-    static func attachmentFile(for source: TransferSource, url: URL) async -> URL? {
-        guard let image = await image(for: source, url: url, side: 120),
-              let data = image.jpegData(compressionQuality: 0.8) else { return nil }
+    static func attachmentFile(for source: TransferSource, url: URL, id: UUID) async -> URL? {
+        let cached = await ActivityThumbs.image(for: id)
+        let thumbnail: UIImage? = if let cached { cached } else { await image(for: source, url: url, side: 120) }
+        guard let data = thumbnail?.jpegData(compressionQuality: 0.8) else { return nil }
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("porthole-thumbnail-\(UUID().uuidString).jpg")
         do { try data.write(to: file) } catch { return nil }
@@ -124,6 +129,15 @@ struct TransferThumbnailView: View {
 }
 
 extension ActivityThumbs {
+    static func sentThumbnail(for id: UUID) async -> UIImage? {
+        if let image = await image(for: id) { return image }
+        guard let source = meta(for: id)?.source, !Task.isCancelled,
+              let thumbnail = await TransferThumbnail.image(for: source, side: side, allowDownload: false),
+              !Task.isCancelled else { return nil }
+        store(thumbnail, meta: Meta(duration: TransferThumbnail.duration(for: source)), for: id)
+        return thumbnail
+    }
+
     /// A sent item's picture and length, taken from where it was sent: the
     /// Photo Library, the original in Files, or Porthole's own copy.
     static func captureSent(id: UUID, source: TransferSource, url: URL) async {

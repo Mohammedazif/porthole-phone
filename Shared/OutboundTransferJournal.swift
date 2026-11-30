@@ -25,6 +25,9 @@ struct OutboundTransferManifest: Codable {
     var version: Int? = nil
 
     var pendingCount: Int { files.filter { !$0.sent }.count }
+    var pendingStagedBytes: Int64 {
+        files.filter { !$0.sent && $0.isStaged }.reduce(0) { $0 + $1.bytes }
+    }
 }
 
 /// The app and Share extension retain a review and its file IDs through a
@@ -114,7 +117,7 @@ struct OutboundTransferJournal {
                 // Only Porthole's own copies take space; originals stay where they are.
                 guard allocation.belongs(to: manifest.destination), manifest.files.allSatisfy({ file in
                     guard file.bytes > 0 else { return false }
-                    guard file.isStaged else { return true }
+                    guard file.isStaged, !file.sent else { return true }
                     guard file.bytes <= available else { return false }
                     available -= file.bytes
                     return true
@@ -125,6 +128,25 @@ struct OutboundTransferJournal {
 
         func record(_ receipt: ShareReceipt) throws {
             try journal.receipts.record(receipt)
+        }
+
+        func discardSentCopy(_ file: OutboundTransferManifest.File, index: Int) {
+            guard file.sent, file.isStaged else { return }
+            // Acknowledged items are never opened again when a batch resumes.
+            // Release the reservation only after its bytes were removed.
+            try? journal.withCatalog {
+                try removeSentCopy(file, index: index)
+            }
+        }
+
+        fileprivate func removeSentCopy(_ file: OutboundTransferManifest.File, index: Int) throws {
+            let url = itemURL(named: file.name, index: index)
+            guard journal.manager.fileExists(atPath: url.path) else { return }
+            try journal.manager.removeItem(at: url)
+            if var allocation = journal.allocation(in: folder) {
+                allocation.bytes = max(0, allocation.bytes - file.bytes)
+                try journal.write(allocation, to: journal.allocationURL(folder))
+            }
         }
 
         func discard() throws { try FileManager.default.removeItem(at: folder) }
@@ -240,8 +262,13 @@ struct OutboundTransferJournal {
         for (id, url) in try batches() {
             guard let batch = Batch(folder: url, id: id, journal: self) else { continue }
             let manifestExists = manager.fileExists(atPath: url.appendingPathComponent("batch.json").path)
-            if isRevoked(url) || !manifestExists || expired(url) || batch.load()?.pendingCount == 0 {
+            let current = batch.load()
+            if isRevoked(url) || !manifestExists || expired(url) || current?.pendingCount == 0 {
                 try? batch.discard()
+            } else if let current {
+                for (index, file) in current.files.enumerated() where file.sent && file.isStaged {
+                    try? batch.removeSentCopy(file, index: index)
+                }
             }
         }
     }

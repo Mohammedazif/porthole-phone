@@ -574,8 +574,6 @@ final class OutboundFileSender: ObservableObject {
                                             pairingID: manifest.destination.stableID))
             let source = file.source.isStaged ? ActivityThumbs.meta(for: file.id)?.source ?? .staged : file.source
             ActivityThumbs.rememberSource(source, for: file.id)
-            let sent = (id: file.id, source: source, url: file.url)
-            Task.detached(priority: .utility) { await ActivityThumbs.captureSent(id: sent.id, source: sent.source, url: sent.url) }
             manifest.files[index].sent = true
             try journalBatch.save(manifest)
         } catch {
@@ -587,7 +585,20 @@ final class OutboundFileSender: ObservableObject {
         let callback = onSaved
         DispatchQueue.main.async { callback?() }
         publish(.sending, progress: batchBytes > 0 ? Double(doneBytes) / Double(batchBytes) : 1, message: "")
-        sendFile(cursor + 1, token: token)
+        let sent = manifest.files[index]
+        if sent.isStaged {
+            ActivityThumbs.captureStaged(id: file.id, at: file.url) { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.generation == token else { return }
+                    journalBatch.discardSentCopy(sent, index: index)
+                    self.sendFile(cursor + 1, token: token)
+                }
+            }
+        } else {
+            Task.detached(priority: .utility) { await ActivityThumbs.captureSent(id: file.id, source: file.source, url: file.url) }
+            sendFile(cursor + 1, token: token)
+        }
     }
 
     /// Reads what the PC already has into the checksum, a piece per turn
@@ -897,7 +908,7 @@ final class OutboundFileSender: ObservableObject {
     private static func notify(about item: Item?, _ post: @escaping (URL?) -> Void) {
         Task {
             var thumbnail: URL?
-            if let item { thumbnail = await TransferThumbnail.attachmentFile(for: item.source, url: item.url) }
+            if let item { thumbnail = await TransferThumbnail.attachmentFile(for: item.source, url: item.url, id: item.id) }
             post(thumbnail)
         }
     }

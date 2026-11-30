@@ -118,7 +118,12 @@ else { require(false, "A saved transfer must return the same durable result") }
 let otherPin = String(repeating: "c", count: 64)
 guard case .staged(let elsewhere) = try store.prepare(transfer, profile: otherPin) else { fatalError("Another PC must get a separate transfer") }
 require(elsewhere.offset == 0, "Transfer IDs are scoped to the pinned PC")
+try elsewhere.handle.write(contentsOf: Data("partial".utf8))
 try elsewhere.handle.close()
+require(store.unfinishedBytes() >= 7, "Storage includes what an unfinished receive has written")
+try store.discardUnfinished()
+require(!FileManager.default.fileExists(atPath: elsewhere.data.path), "Discard removes the hidden partial body")
+require(FileManager.default.fileExists(atPath: resumed.receipt.path), "Discard keeps completed receipts")
 
 let folder = root.appendingPathComponent("saved", isDirectory: true)
 let storage = ReceivedFileStorage(defaultFolder: folder, previewFolder: root.appendingPathComponent("previews"))
@@ -184,6 +189,31 @@ try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInter
 require(outbound.openPending(for: firstPeer) == nil, "Expired batches cannot be reopened")
 outbound.reclaimExpired()
 require(!FileManager.default.fileExists(atPath: oldFolder.path), "Launch cleanup removes expired pending batches")
+
+var mixed: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
+try mixed!.reserve(10)
+try mixed!.reserve(10)
+let mixedFiles: [OutboundTransferManifest.File] = [
+    .init(id: UUID(), name: "Acknowledged.jpg", bytes: 10, digest: pin, sent: true),
+    .init(id: UUID(), name: "Pending.jpg", bytes: 10, digest: pin, sent: false)
+]
+let stagedURLs = try mixedFiles.enumerated().map { index, file in
+    let url = mixed!.itemURL(named: file.name, index: index)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(repeating: 0, count: 10).write(to: url)
+    return url
+}
+try mixed!.save(.init(id: mixed!.id, destination: firstPeer.remembered, files: mixedFiles, version: 3))
+let mixedID = mixed!.id
+mixed = nil
+outbound.reclaimExpired()
+require(!FileManager.default.fileExists(atPath: stagedURLs[0].path), "Cleanup removes acknowledged staging")
+require(FileManager.default.fileExists(atPath: stagedURLs[1].path), "Cleanup keeps staging for pending items")
+if let (batch, manifest) = outbound.openPending(for: firstPeer, id: mixedID) {
+    require(manifest.pendingStagedBytes == 10, "Storage shows only pending staged bytes")
+    try batch.save(manifest)
+    try batch.discard()
+} else { fatalError("Cleanup must leave the pending send resumable") }
 
 var interruptedSend: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
 let providerItem = OutboundTransferManifest.File(id: UUID(), name: "File-20261123-090011-1.jpg", bytes: 10,

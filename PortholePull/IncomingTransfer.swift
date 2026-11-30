@@ -115,6 +115,28 @@ struct IncomingTransferStore {
         _ = try? reclaim(skipping: nil)
     }
 
+    /// Only partial bodies that have never begun publication can be discarded here.
+    func unfinishedDirectories() throws -> [URL] {
+        guard manager.fileExists(atPath: root.path) else { return [] }
+        return try transferDirectories().filter { directory in
+            manager.fileExists(atPath: directory.appendingPathComponent("body").path) &&
+            !manager.fileExists(atPath: directory.appendingPathComponent("saved.json").path) &&
+            !manager.fileExists(atPath: directory.appendingPathComponent("intent.json").path)
+        }
+    }
+
+    func unfinishedBytes() -> Int64 {
+        ((try? unfinishedDirectories()) ?? []).reduce(0) { total, directory in
+            let body = directory.appendingPathComponent("body")
+            let sizes = try? body.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            return total + Int64(sizes?.totalFileAllocatedSize ?? sizes?.fileSize ?? 0)
+        }
+    }
+
+    func discardUnfinished() throws {
+        for directory in try unfinishedDirectories() { try manager.removeItem(at: directory) }
+    }
+
     private var stagingDirectory: URL {
         root.appendingPathComponent("Destination staging", isDirectory: true)
     }

@@ -16,12 +16,16 @@ enum ActivityThumbs {
         var source: TransferSource? = nil
     }
 
-    /// Points on the shorter side; rows draw 48 pt, so this stays sharp at 2x.
+    /// Rows draw 48 pt; fit the cached picture within 192 × 192 pixels.
     static let side: CGFloat = 96
-    private static let cache = NSCache<NSUUID, UIImage>()
-    private static let metaLock = NSLock()
-    private static var metaCache: [UUID: Meta] = [:]
+    private static let diskLimit = 16 * 1024 * 1024
+    private static let cache: NSCache<NSUUID, UIImage> = {
+        let cache = NSCache<NSUUID, UIImage>()
+        cache.countLimit = 24
+        return cache
+    }()
     private static let queue = DispatchQueue(label: "porthole.activity-thumbs", qos: .utility)
+    private static var trimScheduled = false
 
     private static var folder: URL? {
         PortholeAppGroup.containerURL?.appendingPathComponent("ActivityThumbs", isDirectory: true)
@@ -33,6 +37,10 @@ enum ActivityThumbs {
 
     /// Saves a row's picture and details. A nil image keeps the type icon.
     static func store(_ image: UIImage?, meta: Meta?, for id: UUID) {
+        queue.sync { write(image, meta: meta, for: id) }
+    }
+
+    private static func write(_ image: UIImage?, meta: Meta?, for id: UUID) {
         guard let folder else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -45,11 +53,14 @@ enum ActivityThumbs {
                 if let data = small.jpegData(compressionQuality: 0.82) {
                     try data.write(to: url, options: .atomic)
                     cache.setObject(small, forKey: id as NSUUID)
+                    scheduleTrim(in: folder)
                 }
             }
             if let meta, let url = file(id, "json") {
-                try JSONEncoder().encode(meta).write(to: url, options: .atomic)
-                metaLock.lock(); metaCache[id] = meta; metaLock.unlock()
+                let previous = self.meta(for: id)
+                let details = Meta(duration: meta.duration ?? previous?.duration,
+                                   source: meta.source ?? previous?.source)
+                try JSONEncoder().encode(details).write(to: url, options: .atomic)
             }
             DispatchQueue.main.async { NotificationCenter.default.post(name: .portholeActivityThumb, object: id) }
         } catch {
@@ -60,39 +71,72 @@ enum ActivityThumbs {
     static func image(for id: UUID) async -> UIImage? {
         if let hit = cache.object(forKey: id as NSUUID) { return hit }
         guard let url = file(id, "jpg") else { return nil }
-        let image: UIImage? = await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: UIImage(contentsOfFile: url.path)?.preparingForDisplay()) }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let image = UIImage(contentsOfFile: url.path).map(scaled)?.preparingForDisplay()
+                if let image { cache.setObject(image, forKey: id as NSUUID) }
+                continuation.resume(returning: image)
+            }
         }
-        if let image { cache.setObject(image, forKey: id as NSUUID) }
-        return image
     }
 
     static func meta(for id: UUID) -> Meta? {
-        metaLock.lock()
-        let known = metaCache[id]
-        metaLock.unlock()
-        if let known { return known }
-        guard let url = file(id, "json"), let data = try? Data(contentsOf: url),
-              let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return nil }
-        metaLock.lock(); metaCache[id] = meta; metaLock.unlock()
-        return meta
+        guard let url = file(id, "json"), let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Meta.self, from: data)
     }
 
     static func rememberSource(_ source: TransferSource, for id: UUID) {
         guard !source.isStaged else { return }
-        var details = meta(for: id) ?? Meta()
-        guard details.source != source else { return }
-        details.source = source
-        store(nil, meta: details, for: id)
+        guard meta(for: id)?.source != source else { return }
+        store(nil, meta: Meta(source: source), for: id)
     }
 
     static func remove(_ ids: [UUID]) {
-        for id in ids {
-            cache.removeObject(forKey: id as NSUUID)
-            metaLock.lock(); metaCache[id] = nil; metaLock.unlock()
-            for ext in ["jpg", "json"] {
-                if let url = file(id, ext) { try? FileManager.default.removeItem(at: url) }
+        queue.sync {
+            for id in ids {
+                cache.removeObject(forKey: id as NSUUID)
+                for ext in ["jpg", "json"] {
+                    if let url = file(id, ext) { try? FileManager.default.removeItem(at: url) }
+                }
             }
+        }
+    }
+
+    static func clearImages() throws {
+        try queue.sync {
+            cache.removeAllObjects()
+            if let folder, FileManager.default.fileExists(atPath: folder.path) {
+                try trimImages(in: folder, limit: 0)
+            }
+        }
+    }
+
+    private static func scheduleTrim(in folder: URL) {
+        guard !trimScheduled else { return }
+        trimScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(250)) {
+            trimScheduled = false
+            try? trimImages(in: folder)
+        }
+    }
+
+    private static func trimImages(in folder: URL, limit: Int = diskLimit) throws {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let images = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+            .compactMap { url -> (url: URL, id: UUID, bytes: Int, date: Date)? in
+                guard url.pathExtension == "jpg", let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+                      let values = try? url.resourceValues(forKeys: keys) else { return nil }
+                return (url, id, max(1, values.totalFileAllocatedSize ?? values.fileSize ?? 0),
+                        values.contentModificationDate ?? .distantPast)
+            }
+        var bytes = images.reduce(0) { $0 + $1.bytes }
+        guard bytes > limit else { return }
+        for image in images.sorted(by: { $0.date < $1.date }) {
+            do { try FileManager.default.removeItem(at: image.url) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+            cache.removeObject(forKey: image.id as NSUUID)
+            bytes -= image.bytes
+            if bytes <= limit { break }
         }
     }
 
@@ -109,7 +153,9 @@ enum ActivityThumbs {
                 let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 if let modified, modified > cutoff { continue }
                 try? FileManager.default.removeItem(at: url)
+                if url.pathExtension == "jpg" { cache.removeObject(forKey: id as NSUUID) }
             }
+            try? trimImages(in: folder)
         }
     }
 
@@ -121,9 +167,41 @@ enum ActivityThumbs {
     }
 
     static func thumbnail(of url: URL) async -> UIImage? {
-        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side),
-                                                   scale: 2, representationTypes: .thumbnail)
-        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+        try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request(for: url)).uiImage
+    }
+
+    private static func request(for url: URL) -> QLThumbnailGenerator.Request {
+        QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side),
+                                     scale: 2, representationTypes: .thumbnail)
+    }
+
+    /// Give Quick Look a bounded window to read a file before its transfer deletes it.
+    static func captureStaged(id: UUID, at url: URL, completion: @escaping () -> Void) {
+        queue.async {
+            if let picture = file(id, "jpg"), FileManager.default.fileExists(atPath: picture.path) {
+                completion()
+                return
+            }
+            let request = Self.request(for: url)
+            let generator = QLThumbnailGenerator.shared
+            let timeout = DispatchWorkItem {
+                generator.cancel(request)
+                completion()
+            }
+            queue.asyncAfter(deadline: .now() + 1) {
+                guard !timeout.isCancelled else { return }
+                timeout.perform()
+                timeout.cancel()
+            }
+            generator.generateBestRepresentation(for: request) { representation, _ in
+                queue.async {
+                    guard !timeout.isCancelled else { return }
+                    timeout.cancel()
+                    if let representation { write(representation.uiImage, meta: nil, for: id) }
+                    completion()
+                }
+            }
+        }
     }
 
     static func duration(of url: URL) async -> TimeInterval? {
@@ -143,11 +221,12 @@ enum ActivityThumbs {
 
     private static func scaled(_ image: UIImage) -> UIImage {
         let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
-        let shorter = min(pixels.width, pixels.height)
+        let longest = max(pixels.width, pixels.height)
         let target = side * 2
-        guard shorter > target else { return image }
-        let factor = target / shorter
-        let size = CGSize(width: (pixels.width * factor).rounded(), height: (pixels.height * factor).rounded())
+        guard longest > target else { return image }
+        let factor = target / longest
+        let size = CGSize(width: max(1, (pixels.width * factor).rounded()),
+                          height: max(1, (pixels.height * factor).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in

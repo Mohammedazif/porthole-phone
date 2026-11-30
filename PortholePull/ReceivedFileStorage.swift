@@ -513,9 +513,12 @@ final class ReceivedFileStorage {
         cleanedPreviews = true
         lock.unlock()
         if needsCleanup {
-            TransferStaging.removeExpiredDirectories(in: previewFolder, prefix: "",
-                                                     olderThan: Date().addingTimeInterval(-86_400))
+            reclaimAbandonedPreviews(olderThan: Date().addingTimeInterval(-86_400))
         }
+    }
+
+    func reclaimAbandonedPreviews(olderThan cutoff: Date) {
+        TransferStaging.removeExpiredDirectories(in: previewFolder, prefix: "", olderThan: cutoff)
     }
 
     func releasePreview(_ url: URL) {

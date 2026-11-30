@@ -88,6 +88,7 @@ struct ContentView: View {
     @State private var renameDraft = ""
     @State private var forgettingPC: SavedPC?
     @State private var discardingSend: OutboundTransferManifest?
+    @State private var confirmingDiscardReceives = false
 
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
@@ -1274,13 +1275,13 @@ struct ContentView: View {
     /// A sent item opens from where it was sent: Files or the Photo Library.
     private func openSent(_ item: ActivityRecord) {
         guard let source = ActivityThumbs.meta(for: item.id)?.source else {
-            showSheet(.sent(item, nil, "The original is no longer available to Porthole on this iPhone."))
+            showSheet(.sent(item, nil, "Original unavailable"))
             return
         }
         SentOriginal.open(source, name: item.title) { result in
             switch result {
             case .success(let original): showSheet(.sent(item, original, nil))
-            case .failure(let error): showSheet(.sent(item, nil, error.localizedDescription))
+            case .failure: showSheet(.sent(item, nil, "Original unavailable"))
             }
         }
     }
@@ -1452,6 +1453,22 @@ struct ContentView: View {
                 if client.usesCustomSaveFolder {
                     Button("Use default folder") { client.resetSaveFolder() }
                 }
+                Button("Clear cache", systemImage: "trash") {
+                    client.clearCache()
+                    fileSender.refreshPending(for: client.fileSendPeer)
+                }
+                .disabled(client.clearingCache)
+                if client.unfinishedReceiveBytes > 0 {
+                    Button {
+                        confirmingDiscardReceives = true
+                    } label: {
+                        LabeledContent {
+                            Text(ByteCountFormatter.string(fromByteCount: client.unfinishedReceiveBytes, countStyle: .file))
+                        } label: {
+                            Label("Unfinished receives", systemImage: "arrow.down.circle")
+                        }
+                    }
+                }
                 if !client.storageMessage.isEmpty {
                     Text(client.storageMessage).font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1542,6 +1559,13 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .background(phoneBackground)
         .navigationTitle("Settings")
+        .task { client.refreshUnfinishedReceives() }
+        .confirmationDialog("Discard unfinished receives?", isPresented: $confirmingDiscardReceives,
+                            titleVisibility: .visible) {
+            Button("Discard unfinished receives", role: .destructive) { client.discardUnfinishedReceives() }
+        } message: {
+            Text("You’ll need to resend these files from the PC.")
+        }
     }
 
     private var pendingSends: some View {
@@ -1555,6 +1579,10 @@ struct ContentView: View {
                                                  : "\(batch.pendingCount) files")
                         .font(.headline)
                     Text("To \(batch.destination.name)").font(.footnote).foregroundStyle(.secondary)
+                    if batch.pendingStagedBytes > 0 {
+                        Text("\(ByteCountFormatter.string(fromByteCount: batch.pendingStagedBytes, countStyle: .file)) stored on this iPhone")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     HStack(spacing: 20) {
                         if let peer = client.fileSendPeer, peer.samePairing(as: batch.destination) {
                             Button("Resume") {
@@ -1709,7 +1737,11 @@ struct ContentView: View {
 
     private func arrivalBanner(_ arrival: PullClient.Arrival) -> some View {
         HStack(spacing: 12) {
-            FileMark(name: arrival.name, file: arrival.file)
+            if let reference = arrival.reference {
+                ActivityFileThumb(id: reference.id, name: arrival.name) { nil }
+            } else {
+                FileMark(name: arrival.name, file: arrival.file)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(arrival.name) received")
                     .font(.subheadline.weight(.semibold))
@@ -2028,11 +2060,13 @@ private struct FilePreviewSheet: View {
         Task {
             let item = await Task.detached { [keep] () -> SentOriginal? in
                 guard let data = withExtendedLifetime(keep, { try? ZIPPreview.contents(of: entry, in: url) }) else { return nil }
-                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("porthole-zip-preview", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
                 let name = TransferFileName.make((entry.path as NSString).lastPathComponent, index: 0)
                 let preview = folder.appendingPathComponent(name)
                 do {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     try data.write(to: preview)
                     return SentOriginal(name: name, url: preview) { try? FileManager.default.removeItem(at: folder) }
                 } catch {
@@ -2263,6 +2297,7 @@ private struct ActivityRow: View {
         HStack(spacing: 12) {
             if item.isFile {
                 ActivityFileThumb(id: item.id, name: item.title) {
+                    if !item.incoming { return await ActivityThumbs.sentThumbnail(for: item.id) }
                     guard let client, let reference = item.fileReference else { return nil }
                     return await client.localReceivedThumbnail(reference)
                 }
@@ -2301,6 +2336,7 @@ private struct ActivityFileThumb: View {
     var fallback: () async -> UIImage?
     @State private var image: UIImage?
     @State private var duration: TimeInterval?
+    @State private var visible = false
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -2331,9 +2367,16 @@ private struct ActivityFileThumb: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: id) { await load() }
+        .task(id: id) {
+            visible = true
+            await load()
+        }
+        .onDisappear {
+            visible = false
+            image = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .portholeActivityThumb)) { note in
-            guard (note.object as? UUID) == id else { return }
+            guard visible, (note.object as? UUID) == id else { return }
             Task { await load() }
         }
     }
@@ -2343,6 +2386,6 @@ private struct ActivityFileThumb: View {
         duration = ActivityThumbs.meta(for: id)?.duration
         var loaded = await ActivityThumbs.image(for: id)
         if loaded == nil { loaded = await fallback() }
-        if !Task.isCancelled { image = loaded }
+        if visible, !Task.isCancelled { image = loaded }
     }
 }

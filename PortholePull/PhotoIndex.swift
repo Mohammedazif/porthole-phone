@@ -1278,6 +1278,18 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent(name)
     }
 
+    func clearDiskCache() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var cleared = true
+        for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName] {
+            guard let url = Self.cacheURL(name), FileManager.default.fileExists(atPath: url.path) else { continue }
+            do { try FileManager.default.removeItem(at: url) }
+            catch { cleared = false }
+        }
+        return cleared
+    }
+
     private static func removeLegacyCaches() {
         let files = FileManager.default
         if let directory = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {

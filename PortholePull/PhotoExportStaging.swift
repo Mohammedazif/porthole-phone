@@ -4,7 +4,7 @@ import Photos
 /// Bounds a PhotoKit resource download before it reaches the transport.
 final class PhotoExportStaging {
     let file: URL
-    private let sourceIdentifier: String
+    let sourceIdentifier: String
     private let lock = NSLock()
     private let handle: FileHandle
     private var bytes: Int64 = 0

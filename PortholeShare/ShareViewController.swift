@@ -1373,9 +1373,6 @@ private final class ShareTransfer {
                                             name: item.name, bytes: item.bytes,
                                             pairingID: manifest.destination.stableID))
             ActivityThumbs.rememberSource(item.source, for: item.id)
-            // The picture for this row in Porthole's Activity, taken while the file is at hand.
-            let sent = (id: item.id, url: item.url, source: item.source == .staged ? nil : item.source)
-            Task.detached(priority: .utility) { await ActivityThumbs.capture(id: sent.id, fileAt: sent.url, source: sent.source) }
             manifest.files[index].sent = true
             try batch.save(manifest)
         } catch {
@@ -1386,7 +1383,20 @@ private final class ShareTransfer {
         acknowledged.insert(index)
         DispatchQueue.main.async { self.onSaved(index) }
         updateStatus("Saved \(item.name) on your PC.", progress: sendingFraction(bytes: savedBytes))
-        sendFile(at: cursor + 1, on: link)
+        let sent = manifest.files[index]
+        if sent.isStaged {
+            ActivityThumbs.captureStaged(id: item.id, at: item.url) { [weak self, weak link] in
+                guard let self, let link else { return }
+                self.queue.async {
+                    guard self.connection === link else { return }
+                    batch.discardSentCopy(sent, index: index)
+                    self.sendFile(at: cursor + 1, on: link)
+                }
+            }
+        } else {
+            // The main app can regenerate an in-place thumbnail from its bookmark.
+            sendFile(at: cursor + 1, on: link)
+        }
     }
 
     private func write(_ data: Data, on link: NWConnection, then completion: @escaping () -> Void) {

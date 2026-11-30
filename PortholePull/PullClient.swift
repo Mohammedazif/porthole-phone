@@ -138,7 +138,7 @@ final class PullClient: ObservableObject {
     private var pairingCommitted = false
     private var enrolling = false
     private var pendingPairingCapabilities: [String] = []
-    private var originalReceipt: (id: UUID, name: String, bytes: Int64)?
+    private var originalReceipt: (id: UUID, name: String, bytes: Int64, source: TransferSource)?
     private var originalTimer: DispatchWorkItem?
     private var sendingOriginal = false
     private var originalBodyQueued = false
@@ -212,12 +212,15 @@ final class PullClient: ObservableObject {
     private var hasReceivedFiles = UserDefaults.standard.bool(forKey: "porthole.hasReceivedFiles")
     @Published var activityMessage = ""
     @Published var storageMessage = ""
+    @Published private(set) var clearingCache = false
+    @Published private(set) var unfinishedReceiveBytes: Int64 = 0
     @Published private(set) var clipboardHistoryEnabled = UserDefaults.standard.bool(forKey: "porthole.clipboardHistory")
     // Access historyRecords and its load state only on historyQueue.
     private var historyLoaded = false
     private var historyRecords: [ActivityItem] = []
     private var historyAllowsClipboard = UserDefaults.standard.bool(forKey: "porthole.clipboardHistory")
     private let fileQueue = DispatchQueue(label: "porthole.files")
+    private let sessionStartedAt = Date()
     private let fileStorage: ReceivedFileStorage = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         return ReceivedFileStorage(defaultFolder: docs,
@@ -928,6 +931,77 @@ final class PullClient: ObservableObject {
         }
     }
 
+    func clearCache() {
+        guard !clearingCache else { return }
+        clearingCache = true
+        storageMessage = ""
+        let photoIndex = index
+        fileQueue.async {
+            var cleared = true
+            do { try ActivityThumbs.clearImages() }
+            catch { cleared = false }
+            if let photoIndex, !photoIndex.clearDiskCache() { cleared = false }
+            self.reclaimTemporaryFiles()
+            for container in OutboundFileSender.storageContainers {
+                OutboundTransferJournal(container: container).reclaimExpired()
+            }
+            let result = cleared
+            self.queue.async {
+                let receiving = self.incomingOperation != nil
+                self.incomingQueue.async {
+                    if !receiving { self.incomingStore.reclaimExpired() }
+                    let unfinished = self.incomingStore.unfinishedBytes()
+                    DispatchQueue.main.async {
+                        self.clearingCache = false
+                        self.unfinishedReceiveBytes = unfinished
+                        self.storageMessage = result ? "Cache cleared." : "Some cached files couldn’t be cleared. Try again."
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshUnfinishedReceives() {
+        incomingQueue.async {
+            let bytes = self.incomingStore.unfinishedBytes()
+            DispatchQueue.main.async { self.unfinishedReceiveBytes = bytes }
+        }
+    }
+
+    func discardUnfinishedReceives() {
+        queue.async {
+            guard self.incomingOperation == nil else {
+                DispatchQueue.main.async { self.storageMessage = "Wait for the current receive to finish." }
+                return
+            }
+            self.pausedPush = nil
+            self.incomingQueue.async {
+                let message: String
+                do {
+                    try self.incomingStore.discardUnfinished()
+                    message = "Unfinished receives cleared."
+                } catch {
+                    message = "Some unfinished receives couldn’t be cleared. Try again."
+                }
+                let bytes = self.incomingStore.unfinishedBytes()
+                DispatchQueue.main.async {
+                    self.unfinishedReceiveBytes = bytes
+                    self.storageMessage = message
+                }
+            }
+        }
+    }
+
+    private func reclaimTemporaryFiles() {
+        fileStorage.reclaimAbandonedPreviews(olderThan: sessionStartedAt)
+        let temporary = FileManager.default.temporaryDirectory
+        TransferStaging.removeExpiredDirectories(in: temporary, prefix: "Original-", olderThan: sessionStartedAt)
+        for name in ["porthole-sent-preview", "porthole-zip-preview"] {
+            TransferStaging.removeExpiredDirectories(in: temporary.appendingPathComponent(name, isDirectory: true),
+                                                     prefix: "", olderThan: sessionStartedAt)
+        }
+    }
+
     private func reportSaveFolder(_ message: String) {
         let name = fileStorage.folderName
         let custom = fileStorage.usesCustomFolder
@@ -1092,14 +1166,14 @@ final class PullClient: ObservableObject {
     }
 
     /// Callable from any queue; the list lives on the main thread.
-    private func note(_ title: String, _ detail: String, file: Bool, incoming: Bool,
+    private func note(_ title: String, _ detail: String, file: Bool, incoming: Bool, id: UUID = UUID(),
                       path: String? = nil, receivedFile: ReceivedFileReference? = nil,
                       clipboardText: String? = nil, clipboardImage: Data? = nil, bytes: Int64? = nil) {
         DispatchQueue.main.async {
             let shown = detail.replacingOccurrences(of: "the PC", with: self.computerName)
             self.historyQueue.async {
                 guard file || self.historyAllowsClipboard else { return }
-                let record = ActivityItem(title: title, detail: shown, isFile: file, incoming: incoming,
+                let record = ActivityItem(id: id, title: title, detail: shown, isFile: file, incoming: incoming,
                                           path: path, receivedFile: receivedFile, clipboardText: clipboardText, bytes: bytes)
                 if self.historyLoaded {
                     do {
@@ -1134,9 +1208,7 @@ final class PullClient: ObservableObject {
             didReclaimStaging = true
             PhoneNotice.removePreviousFileAlerts()
             fileQueue.async {
-                self.fileStorage.reclaimOldPreviews()
-                TransferStaging.removeExpiredDirectories(in: FileManager.default.temporaryDirectory, prefix: "Original-",
-                                                         olderThan: Date().addingTimeInterval(-86400))
+                self.reclaimTemporaryFiles()
             }
         }
         recoverReceivedTransfers()
@@ -2274,7 +2346,7 @@ final class PullClient: ObservableObject {
             return
         }
         let id = UUID()
-        originalReceipt = (id, name, size)
+        originalReceipt = (id, name, size, .photo(asset: stage.sourceIdentifier, resource: name))
         originalBodyQueued = false
         originalEarlyReceipt = nil
         send("FILE2 \(id.uuidString.lowercased()) \(size) \(name)\n")
@@ -2341,7 +2413,10 @@ final class PullClient: ObservableObject {
         originalBodyQueued = false
         exporting = false
         if saved == true {
-            note(receipt.name, "Original saved on \(peer.name)", file: true, incoming: false, bytes: receipt.bytes)
+            ActivityThumbs.rememberSource(receipt.source, for: receipt.id)
+            note(receipt.name, "Original saved on \(peer.name)", file: true, incoming: false,
+                 id: receipt.id, bytes: receipt.bytes)
+            Task { _ = await ActivityThumbs.sentThumbnail(for: receipt.id) }
         }
         DispatchQueue.main.async {
             guard self.fileSendPeer?.id == peer.id else { return }
