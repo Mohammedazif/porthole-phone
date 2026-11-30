@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UniformTypeIdentifiers
 
 /// Streams a Photo Library item's original to the PC without copying it.
 /// Photos pushes the data as it reads (or downloads) it; this holds a few
@@ -41,9 +42,23 @@ final class PhotoBodyReader: TransferBodyReader {
     /// The original photo or video of an item (not an edit's rendering).
     static func resource(of asset: PHAsset, named name: String?) -> PHAssetResource? {
         let resources = PHAssetResource.assetResources(for: asset)
-        if let name, let match = resources.first(where: { $0.originalFilename == name }) { return match }
         let wanted: PHAssetResourceType = asset.mediaType == .video ? .video : asset.mediaType == .audio ? .audio : .photo
+        if let name {
+            return resources.first { $0.type == wanted && $0.originalFilename == name }
+                ?? resources.first { $0.originalFilename == name }
+        }
         return resources.first { $0.type == wanted } ?? resources.first
+    }
+
+    /// Extra resources can represent edits, Live Photos or alternative formats.
+    /// In those cases the picker exports the selected representation.
+    static func uneditedResource(of asset: PHAsset, offeredAs type: UTType) -> PHAssetResource? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard resources.count == 1, let resource = resources.first,
+              (asset.mediaType == .image && resource.type == .photo) ||
+              (asset.mediaType == .video && resource.type == .video),
+              let originalType = UTType(resource.uniformTypeIdentifier), originalType.conforms(to: type) else { return nil }
+        return resource
     }
 
     func seek(to offset: Int64) throws {

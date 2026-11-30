@@ -104,9 +104,8 @@ final class OutboundFileSender: ObservableObject {
         prepare(urls.map(SendPick.file), for: peer)
     }
 
-    /// Reads each pick once for its size and checksum. Files and Photo
-    /// Library items are not copied: they are read again from where they are
-    /// when sent, so a retry works later and nothing takes extra space.
+    /// Prepares file sizes and any checksums required by the PC. Files and
+    /// accessible, unedited Photo Library items are read from their sources.
     func prepare(_ picks: [SendPick], for peer: TrustedPeer) {
         let attempt = preparation.begin()
         queue.async {
@@ -134,20 +133,12 @@ final class OutboundFileSender: ObservableObject {
                     case .file(let url):
                         item = try Self.original(url, index: index, batch: batch, quick: quick, cancelled: cancelled)
                     case .photo(let identifier, let provider):
-                        // iOS's own copy first, as the Share Sheet gets: on the same
-                        // volume it's a clone, quick and taking no extra space. When
-                        // there isn't room for it, the original streams from Photos.
-                        if quick, let provider, Self.roomForCopy(identifier, in: batch.folder),
-                           let copied = try? Self.copy(provider, index: index, batch: batch, remaining: remaining,
-                                                       quick: true, cancelled: cancelled) {
-                            item = copied
-                            how = "iOS's copy"
-                            remaining -= item.bytes
-                        } else if let identifier, let photo = try Self.libraryItem(identifier, index: index, batch: batch,
-                                                                             quick: quick, cancelled: cancelled) {
+                        if let identifier, let photo = try Self.libraryItem(identifier, picker: provider, index: index,
+                                                                             batch: batch, quick: quick, cancelled: cancelled) {
                             item = photo
-                            how = "photo library"
+                            how = "direct from Photo Library"
                         } else if let provider {
+                            if cancelled() { throw TransferStaging.Failure.cancelled }
                             how = "copy from the picker"
                             item = try Self.copy(provider, index: index, batch: batch, remaining: remaining,
                                                  quick: quick, cancelled: cancelled)
@@ -219,16 +210,6 @@ final class OutboundFileSender: ObservableObject {
                     digest: result.digest, source: .file(bookmark: bookmark))
     }
 
-    /// Whether iOS's copy of a Photo Library item still leaves room on this iPhone.
-    private static func roomForCopy(_ identifier: String?, in folder: URL) -> Bool {
-        guard let identifier,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject,
-              let resource = PhotoBodyReader.resource(of: asset, named: nil),
-              let bytes = PhotoLibraryLookup.size(of: resource),
-              let free = TransferMeasure.freeSpace(at: folder) else { return true }
-        return free - bytes >= TransferMeasure.keepFree
-    }
-
     /// The size of a file already on this iPhone (not one still in iCloud).
     private static func localSize(of url: URL) -> Int64? {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
@@ -237,29 +218,45 @@ final class OutboundFileSender: ObservableObject {
         return Int64(size)
     }
 
-    /// A Photo Library item, read from the library itself. Nil when this
-    /// iPhone does not let Porthole read it (limited access).
-    private static func libraryItem(_ identifier: String, index: Int, batch: OutboundTransferJournal.Batch,
+    /// Reads from Photos when the picked version can be identified directly.
+    private static func libraryItem(_ identifier: String, picker: NSItemProvider?, index: Int, batch: OutboundTransferJournal.Batch,
                                     quick: Bool, cancelled: @escaping () -> Bool) throws -> Item? {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject,
-              let resource = PhotoBodyReader.resource(of: asset, named: nil) else { return nil }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return nil }
+        let resource: PHAssetResource?
+        if let picker {
+            resource = pickerType(picker).flatMap { PhotoBodyReader.uneditedResource(of: asset, offeredAs: $0) }
+        } else {
+            resource = PhotoBodyReader.resource(of: asset, named: nil)
+        }
+        guard let resource else { return nil }
         let name = TransferFileName.make(resource.originalFilename, index: index)
+        let source = TransferSource.photo(asset: identifier, resource: resource.originalFilename)
         if quick, let bytes = PhotoLibraryLookup.size(of: resource), bytes > 0 {
             return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: bytes,
-                        digest: "", source: .photo(asset: identifier, resource: resource.originalFilename))
+                        digest: "", source: source)
         }
-        let reader = try PhotoBodyReader(asset: identifier, resource: resource.originalFilename)
-        defer { reader.close() }
-        let measured = try TransferMeasure.measure(reader, cancelled: cancelled)
-        return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: measured.bytes,
-                    digest: measured.digest, source: .photo(asset: identifier, resource: resource.originalFilename))
+        do {
+            let reader = try PhotoBodyReader(asset: identifier, resource: resource.originalFilename)
+            defer { reader.close() }
+            let measured = try TransferMeasure.measure(reader, cancelled: cancelled)
+            return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: measured.bytes,
+                        digest: measured.digest, source: source)
+        } catch {
+            guard picker != nil, !cancelled() else { throw error }
+            DiagnosticLog.note("send: could not read from Photos during preparation (\(error.localizedDescription))")
+            return nil
+        }
     }
 
-    /// The picker's own copy, when the library itself can't be read.
+    private static func pickerType(_ provider: NSItemProvider) -> UTType? {
+        let types = provider.registeredTypeIdentifiers.compactMap(UTType.init)
+        return types.first { $0.conforms(to: .movie) || $0.conforms(to: .image) } ?? types.first
+    }
+
+    /// Exports the version the picker offered, including edits.
     private static func copy(_ provider: NSItemProvider, index: Int, batch: OutboundTransferJournal.Batch,
                              remaining: Int64, quick: Bool, cancelled: @escaping () -> Bool) throws -> Item {
-        let types = provider.registeredTypeIdentifiers.compactMap(UTType.init)
-        guard let type = types.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .image) }) ?? types.first else {
+        guard let type = pickerType(provider) else {
             throw SendError.message("This item can't be sent.")
         }
         let done = DispatchSemaphore(value: 0)
