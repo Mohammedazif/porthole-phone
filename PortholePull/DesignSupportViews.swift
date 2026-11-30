@@ -249,7 +249,7 @@ struct SendFilesSheet: View {
                     if !reviewingConnectedPeer, sender.phase != .sent {
                         Text(transferAvailability).font(.footnote).foregroundStyle(.secondary)
                     } else if sender.phase == .sending {
-                        Text("You can leave Porthole. Progress appears on the Lock Screen.")
+                        Text("You can leave Porthole and follow progress on the Lock Screen.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

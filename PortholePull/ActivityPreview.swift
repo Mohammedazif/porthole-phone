@@ -7,7 +7,7 @@ import UIKit
 /// The original of something sent from this iPhone, opened for a preview:
 /// the file in Files, or the item in the Photo Library. Releases its access
 /// (or its temporary copy) once the preview closes.
-final class SentOriginal {
+final class SentOriginal: Identifiable {
     let name: String
     let url: URL?
     let player: AVPlayer?
@@ -61,7 +61,7 @@ final class SentOriginal {
                 options.deliveryMode = .automatic
                 PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
                     guard let item else {
-                        finish(.failure(Unavailable(errorDescription: "Porthole couldn’t open this video.")))
+                        finish(.failure(Unavailable(errorDescription: "Couldn’t open this video.")))
                         return
                     }
                     finish(.success(SentOriginal(name: name, player: AVPlayer(playerItem: item))))
@@ -81,7 +81,7 @@ final class SentOriginal {
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     try data.write(to: copy)
                 } catch {
-                    finish(.failure(Unavailable(errorDescription: "Porthole couldn’t open this photo.")))
+                    finish(.failure(Unavailable(errorDescription: "Couldn’t open this photo.")))
                     return
                 }
                 finish(.success(SentOriginal(name: name, url: copy) {

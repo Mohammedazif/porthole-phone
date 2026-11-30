@@ -88,10 +88,10 @@ struct ContentView: View {
     @State private var renameDraft = ""
     @State private var forgettingPC: SavedPC?
     @State private var discardingSend: OutboundTransferManifest?
-    @State private var showingPendingSends = false
     @State private var confirmingUnlistedSendCleanup = false
     @State private var clearingUnlistedSends = false
     @State private var unlistedSendMessage = ""
+    @State private var confirmingClearCache = false
     @State private var confirmingDiscardReceives = false
 
     private var visibleUnreadRecordIDs: Set<UUID> {
@@ -237,6 +237,7 @@ struct ContentView: View {
         }
         .onChange(of: client.fileSendPeer) { _, peer in
             fileSender.refreshPending(for: peer)
+            handleSendNotice()
             if peer != nil { takeShareHandoff() }
             if pendingWidgetShortcut != nil { presentNextSheet() }
         }
@@ -263,14 +264,14 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text(activityFilter == 2
-                 ? "This removes saved clipboard items from Porthole on this iPhone."
+                 ? "Removes the items saved in Clipboard history on this iPhone."
                  : "This removes activity records. You can still find received files in their saved folders.")
         }
-        .alert("Stop screen sharing?", isPresented: $confirmingStopBroadcast) {
+        .confirmationDialog("Stop screen sharing?", isPresented: $confirmingStopBroadcast, titleVisibility: .visible) {
             Button("Stop sharing", role: .destructive, action: stopBroadcast)
             Button("Cancel", role: .cancel) { }
         }
-        .alert("Porthole", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+        .alert("Notice", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
             Button("OK", role: .cancel) { actionError = nil }
         } message: { Text(actionError ?? "") }
         .alert("Rename PC", isPresented: Binding(get: { renamingPC != nil }, set: { if !$0 { renamingPC = nil } })) {
@@ -635,14 +636,14 @@ struct ContentView: View {
 
     /// A tapped notification about sending.
     private func handleSendNotice() {
-        guard let action = NoticeDelegate.takeSendAction() else { return }
-        switch action {
+        guard let notice = NoticeDelegate.takeSendAction(canResume: client.fileSendPeer != nil) else { return }
+        switch notice.action {
         case .handoff:
             takeShareHandoff()
         case .resume:
             guard let peer = client.fileSendPeer else { return }
             // Continue where it stopped; the sheet shows the progress.
-            fileSender.restorePending(for: peer)
+            fileSender.restorePending(for: peer, id: notice.batchID)
             fileSender.send(to: peer) { client.importSentReceipts() }
             showSheet(.sendReview(peer))
         case .open:
@@ -1034,7 +1035,7 @@ struct ContentView: View {
             get: { soundMode },
             set: { mode in
                 guard TrustedPeerStore.setSoundMode(mode) else {
-                    actionError = "Porthole couldn’t save your sound setting. Try again."
+                    actionError = "Couldn’t save your sound setting. Try again."
                     return
                 }
                 soundMode = mode
@@ -1494,7 +1495,7 @@ struct ContentView: View {
                 }
                 .disabled(client.notificationAuthorization == .denied)
             } footer: {
-                if client.notificationAuthorization == .denied { Text("iOS has blocked notifications for Porthole.") }
+                if client.notificationAuthorization == .denied { Text("Notifications are turned off in iOS Settings.") }
             }
 
             Section {
@@ -1558,14 +1559,23 @@ struct ContentView: View {
 
     private var transferStorage: some View {
         let showsSends = !fileSender.pendingBatches.isEmpty || fileSender.unlistedSends.count > 0
+        let resumeNote = Text("Interrupted transfers can resume for up to 6 hours.")
         return List {
             Section {
                 Button("Clear cache", systemImage: "trash") {
-                    client.clearCache {
-                        fileSender.refreshPending(for: client.fileSendPeer)
-                    }
+                    confirmingClearCache = true
                 }
                 .disabled(client.clearingCache)
+                .confirmationDialog("Clear cache?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
+                    Button("Clear cache", role: .destructive) {
+                        client.clearCache {
+                            fileSender.refreshPending(for: client.fileSendPeer)
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { }
+                } message: {
+                    Text("Removes cached previews and the local photo library index.")
+                }
                 if client.unfinishedReceiveBytes > 0 {
                     Button {
                         confirmingDiscardReceives = true
@@ -1584,34 +1594,30 @@ struct ContentView: View {
                 Text("Cache")
             } footer: {
                 if !showsSends, client.unfinishedReceiveBytes > 0 {
-                    Text("Interrupted transfers can resume for up to 6 hours. After that, send the file again.")
+                    resumeNote
                 }
             }
 
             if showsSends {
                 Section {
-                    Button {
-                        showingPendingSends = true
+                    NavigationLink {
+                        pendingSends
                     } label: {
                         LabeledContent {
                             if !fileSender.pendingBatches.isEmpty { Text("\(fileSender.pendingBatches.count)") }
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
                         } label: {
                             Label("Pending sends", systemImage: "arrow.up.circle")
                         }
                     }
                 } footer: {
-                    Text("Interrupted transfers can resume for up to 6 hours. After that, send the file again.")
+                    resumeNote
                 }
             }
         }
         .scrollContentBackground(.hidden)
         .background(phoneBackground)
         .navigationTitle("Manage storage")
-        .navigationDestination(isPresented: $showingPendingSends) { pendingSends }
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             client.refreshUnfinishedReceives()
             fileSender.refreshPending(for: client.fileSendPeer)
@@ -1672,7 +1678,7 @@ struct ContentView: View {
                                 }
                             }
                         } message: {
-                            Text("This removes temporary copies for sends that Porthole couldn’t open. Listed transfers can still resume.")
+                            Text("Removes temporary copies from transfers that can’t resume.")
                         }
                     }
                 } footer: {
@@ -1680,12 +1686,13 @@ struct ContentView: View {
                         Text(unlistedSendMessage)
                     } else {
                         let size = ByteCountFormatter.string(fromByteCount: fileSender.unlistedSends.bytes, countStyle: .file)
-                        Text("\(size) stored in sends that Porthole couldn’t open.")
+                        Text("\(size) used by transfers that can’t resume.")
                     }
                 }
             }
         }
         .navigationTitle("Pending sends")
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             unlistedSendMessage = ""
             fileSender.refreshPending(for: client.fileSendPeer)
@@ -1972,24 +1979,21 @@ private struct FilePreviewSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var preview: UIImage?
     @State private var action: FileAction?
-    @State private var archive: ZIPPreview?
-    @State private var archiveRead = false
-    @State private var openingEntry: Int?
-    @State private var entryFailed = false
 
     private enum FileAction: Identifiable {
-        case share, export, archiveEntry(SentOriginal)
-        var id: String {
-            switch self {
-            case .share: "share"
-            case .export: "export"
-            case .archiveEntry: "archive-entry"
-            }
-        }
+        case archive, share, export
+        var id: Self { self }
     }
 
     private var fileExtension: String { (name as NSString).pathExtension.lowercased() }
+    private var isZIP: Bool { fileExtension == "zip" }
     private var isArchive: Bool { ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"].contains(fileExtension) }
+
+    private var fileType: String {
+        if isZIP { return "ZIP archive" }
+        guard !fileExtension.isEmpty else { return "File" }
+        return UTType(filenameExtension: fileExtension)?.localizedDescription ?? "\(fileExtension.uppercased()) file"
+    }
 
     private var previewURL: URL? {
         guard let url, !isArchive, !["exe", "msi", "dll", "apk", "ipa"].contains(fileExtension),
@@ -2022,7 +2026,7 @@ private struct FilePreviewSheet: View {
         .presentationDetents(detents)
     }
 
-    private var detents: Set<PresentationDetent> { previewURL != nil || fileExtension == "zip" ? [.large] : [.medium, .large] }
+    private var detents: Set<PresentationDetent> { previewURL != nil ? [.large] : [.medium, .large] }
 
     private var details: some View {
         NavigationStack {
@@ -2034,28 +2038,34 @@ private struct FilePreviewSheet: View {
                                 .resizable()
                                 .scaledToFit()
                         } else {
-                            Image(systemName: "doc.fill")
-                                .font(.largeTitle)
+                            Image(systemName: isArchive ? "doc.zipper" : "doc")
+                                .font(.title2)
                                 .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, minHeight: 96)
                         }
                     }
                     .frame(maxHeight: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityHidden(true)
-                    Text(name)
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                        .textSelection(.enabled)
+                    VStack(spacing: 4) {
+                        Text(name)
+                            .font(.headline)
+                            .textSelection(.enabled)
+                        Text(fileType)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
                     if let unavailable {
                         Text(unavailable)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
-                    if fileExtension == "zip", url != nil { archiveContents }
                     if url != nil {
-                        GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: true) {
+                        if isZIP {
+                            GlassCapsuleButton(title: "Preview", systemImage: "eye", prominent: true) { action = .archive }
+                        }
+                        GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: !isZIP) {
                             action = .share
                         }
                     }
@@ -2076,51 +2086,88 @@ private struct FilePreviewSheet: View {
         }
         .sheet(item: $action) { action in
             switch action {
+            case .archive:
+                if let url { ZIPArchivePreview(name: name, url: url, keep: keep) }
             case .share:
                 if let url { ActivitySheet(url: url, keep: keep) }
             case .export:
                 if let url { ExportPicker(url: url, keep: keep) }
-            case .archiveEntry(let entry):
-                if let url = entry.url { QuickLookFile(url: url, keep: entry) }
             }
         }
-        .alert("Couldn’t preview this file", isPresented: $entryFailed) { Button("OK", role: .cancel) {} }
         .task(id: activityID) {
-            if fileExtension == "zip", let url {
-                let contents = await Task.detached { [keep] in withExtendedLifetime(keep) { try? ZIPPreview.read(url) } }.value
-                if !Task.isCancelled { archive = contents; archiveRead = true }
-                return
-            }
+            guard !isZIP else { return }
             var thumbnail = await ActivityThumbs.image(for: activityID)
             if thumbnail == nil, let url { thumbnail = await ActivityThumbs.thumbnail(of: url) }
             if !Task.isCancelled { preview = thumbnail }
         }
     }
+}
+
+private struct ZIPArchivePreview: View {
+    let name: String
+    let url: URL
+    let keep: AnyObject?
+    @Environment(\.dismiss) private var dismiss
+    @State private var archive: ZIPPreview?
+    @State private var archiveRead = false
+    @State private var openingEntry: ZIPPreview.Entry?
+    @State private var preview: SentOriginal?
+    @State private var entryFailed = false
+
+    var body: some View {
+        NavigationStack {
+            contents
+                .navigationTitle(name)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
+        }
+        .sheet(item: $preview) { item in
+            if let url = item.url { QuickLookFile(url: url, keep: item).ignoresSafeArea() }
+        }
+        .alert("Couldn’t preview this file", isPresented: $entryFailed) { Button("OK", role: .cancel) { } }
+        .task {
+            let result = await Task.detached { [url, keep] in
+                withExtendedLifetime(keep) { try? ZIPPreview.read(url) }
+            }.value
+            guard !Task.isCancelled else { return }
+            archive = result
+            archiveRead = true
+        }
+        .task(id: openingEntry?.id) {
+            if let openingEntry { await previewEntry(openingEntry) }
+        }
+    }
 
     @ViewBuilder
-    private var archiveContents: some View {
+    private var contents: some View {
         if let archive {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Contents").font(.headline)
-                if archive.entries.isEmpty { Text("Empty archive").foregroundStyle(.secondary) }
-                LazyVStack(spacing: 0) {
-                    ForEach(archive.entries) { entry in
-                        if canPreview(entry) {
-                            Button { previewEntry(entry) } label: { archiveRow(entry, openable: true) }
-                                .buttonStyle(.plain)
-                                .disabled(openingEntry != nil)
-                        } else {
-                            archiveRow(entry, openable: false)
+            if archive.count == 0 {
+                ContentUnavailableView("Empty archive", systemImage: "doc.zipper")
+            } else {
+                List {
+                    Section {
+                        ForEach(archive.entries) { entry in
+                            if canPreview(entry) {
+                                Button { openingEntry = entry } label: { archiveRow(entry, openable: true) }
+                                    .buttonStyle(.plain)
+                                    .disabled(openingEntry != nil)
+                            } else {
+                                archiveRow(entry, openable: false)
+                            }
                         }
-                        Divider()
+                    } header: {
+                        Text("Contents")
+                    } footer: {
+                        if archive.count > archive.entries.count {
+                            Text("Showing \(archive.entries.count) of \(archive.count) entries")
+                        }
                     }
-                }
-                if archive.count > archive.entries.count {
-                    Text("Showing \(archive.entries.count) of \(archive.count) entries").font(.footnote).foregroundStyle(.secondary)
                 }
             }
         } else if archiveRead {
-            Text("Archive contents unavailable").font(.subheadline).foregroundStyle(.secondary)
+            ContentUnavailableView("Archive contents unavailable", systemImage: "doc.zipper")
         } else {
             ProgressView("Reading archive")
         }
@@ -2131,7 +2178,7 @@ private struct FilePreviewSheet: View {
             Image(systemName: entry.isFolder ? "folder" : "doc").foregroundStyle(.secondary)
             Text(entry.path).lineLimit(2)
             Spacer()
-            if openingEntry == entry.id { ProgressView() }
+            if openingEntry?.id == entry.id { ProgressView() }
             else if openable { Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary) }
         }
         .frame(minHeight: 44)
@@ -2144,29 +2191,29 @@ private struct FilePreviewSheet: View {
         return [.image, .text, .pdf, .audio, .movie].contains { type.conforms(to: $0) }
     }
 
-    private func previewEntry(_ entry: ZIPPreview.Entry) {
-        guard let url, openingEntry == nil else { return }
-        openingEntry = entry.id
-        Task {
-            let item = await Task.detached { [keep] () -> SentOriginal? in
-                guard let data = withExtendedLifetime(keep, { try? ZIPPreview.contents(of: entry, in: url) }) else { return nil }
-                let folder = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("porthole-zip-preview", isDirectory: true)
-                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let name = TransferFileName.make((entry.path as NSString).lastPathComponent, index: 0)
-                let preview = folder.appendingPathComponent(name)
-                do {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    try data.write(to: preview)
-                    return SentOriginal(name: name, url: preview) { try? FileManager.default.removeItem(at: folder) }
-                } catch {
-                    try? FileManager.default.removeItem(at: folder)
-                    return nil
-                }
-            }.value
-            openingEntry = nil
-            if let item, let url = item.url, QLPreviewController.canPreview(url as NSURL) { action = .archiveEntry(item) }
-            else { entryFailed = true }
+    private func previewEntry(_ entry: ZIPPreview.Entry) async {
+        let item = await Task.detached { [url, keep] () -> SentOriginal? in
+            guard let data = withExtendedLifetime(keep, { try? ZIPPreview.contents(of: entry, in: url) }) else { return nil }
+            let folder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("porthole-zip-preview", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let name = TransferFileName.make((entry.path as NSString).lastPathComponent, index: 0)
+            let preview = folder.appendingPathComponent(name)
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try data.write(to: preview)
+                return SentOriginal(name: name, url: preview) { try? FileManager.default.removeItem(at: folder) }
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+                return nil
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        openingEntry = nil
+        if let item, let url = item.url, QLPreviewController.canPreview(url as NSURL) {
+            preview = item
+        } else {
+            entryFailed = true
         }
     }
 }

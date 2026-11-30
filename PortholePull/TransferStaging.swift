@@ -28,9 +28,9 @@ enum TransferStaging {
             switch self {
             case .cancelled: return "File preparation was canceled."
             case .invalidFile: return "Select non-empty regular files."
-            case .desktopFileLimit: return "This file is larger than Porthole on the PC accepts. Update Porthole on the PC."
+            case .desktopFileLimit: return "This file exceeds the PC’s transfer size limit. Update Porthole on the PC."
             case .batchLimit: return "Select up to 2 TB of files per transfer."
-            case .pendingBatchLimit: return "Porthole has eight pending sends. Finish or discard a pending transfer in Porthole, then try again."
+            case .pendingBatchLimit: return "There are eight pending sends. In Porthole, go to Settings › Manage storage to resume or discard a transfer."
             case .sharedBudget: return "Pending transfers use the shared file limit. Complete or discard a pending transfer first."
             case .insufficientSpace: return "Not enough space to prepare these files. Free space or select fewer files."
             case .changed: return "A selected file changed while it was being prepared. Select it again."

@@ -70,9 +70,10 @@ enum PhoneNotice {
 final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NoticeDelegate()
     private static var pendingFiles: [ReceivedFileReference] = []
-    private static var pendingSendAction: SendNotice.Action?
+    private static var pendingSendAction: (action: SendNotice.Action, batchID: UUID?)?
 
-    static func takeSendAction() -> SendNotice.Action? {
+    static func takeSendAction(canResume: Bool) -> (action: SendNotice.Action, batchID: UUID?)? {
+        guard pendingSendAction?.action != .resume || canResume else { return nil }
         defer { pendingSendAction = nil }
         return pendingSendAction
     }
@@ -107,8 +108,9 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
         }
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
         if let action = (payload[SendNotice.key] as? String).flatMap(SendNotice.Action.init(rawValue:)) {
+            let batchID = (payload["porthole.send.batch"] as? String).flatMap(UUID.init(uuidString:))
             DispatchQueue.main.async {
-                Self.pendingSendAction = action
+                Self.pendingSendAction = (action, batchID)
                 NotificationCenter.default.post(name: .portholeSendNotice, object: nil)
                 completionHandler()
             }
@@ -226,6 +228,7 @@ final class PullClient: ObservableObject {
     @Published var storageMessage = ""
     @Published private(set) var cacheMessage = ""
     @Published private(set) var clearingCache = false
+    private var cacheSuccessDismissal: DispatchWorkItem?
     @Published private(set) var unfinishedReceiveBytes: Int64 = 0
     @Published private(set) var clipboardHistoryEnabled = UserDefaults.standard.bool(forKey: "porthole.clipboardHistory")
     // Access historyRecords and its load state only on historyQueue.
@@ -930,7 +933,7 @@ final class PullClient: ObservableObject {
                     self.historyRecords = try self.historyStore.save(merged)
                     self.publishHistory()
                     for receipt in receipts { try journal.markImported(receipt.id) }
-                } catch { self.reportHistory("Sent activity could not be imported. Porthole will retry.") }
+                } catch { self.reportHistory("Couldn’t import sent activity. The import will retry automatically.") }
             }
         }
     }
@@ -956,6 +959,8 @@ final class PullClient: ObservableObject {
     func clearCache(completion: @escaping () -> Void) {
         guard !clearingCache else { return }
         clearingCache = true
+        cacheSuccessDismissal?.cancel()
+        cacheSuccessDismissal = nil
         cacheMessage = ""
         let photoIndex = index
         fileQueue.async {
@@ -976,7 +981,16 @@ final class PullClient: ObservableObject {
                     DispatchQueue.main.async {
                         self.clearingCache = false
                         self.unfinishedReceiveBytes = unfinished
-                        self.cacheMessage = result ? "Cache cleared." : "Some cached files couldn’t be cleared. Try again."
+                        let message = result ? "Cache cleared." : "Some cached files couldn’t be cleared. Try again."
+                        self.cacheMessage = message
+                        if result {
+                            let dismiss = DispatchWorkItem { [weak self] in
+                                self?.cacheSuccessDismissal = nil
+                                if self?.cacheMessage == message { self?.cacheMessage = "" }
+                            }
+                            self.cacheSuccessDismissal = dismiss
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: dismiss)
+                        }
                         completion()
                     }
                 }
@@ -1454,7 +1468,7 @@ final class PullClient: ObservableObject {
         }
         let peer = TrustedPeer(host: host, name: host, fingerprint: fingerprint, id: UUID())
         guard PendingPairing.prepare(peer, code: token) else {
-            status = "Porthole couldn’t save this pending pairing in the iPhone Keychain."
+            status = "Couldn’t save this pending pairing in the iPhone Keychain."
             return false
         }
         let previous = requestedPeer ?? savedPeer()
@@ -1532,7 +1546,7 @@ final class PullClient: ObservableObject {
             self.enrolling = token.utf8.count == 8
             self.pairingKey = token.utf8.count == 32 ? token : pendingKey ?? PairingCredential.getOrCreate("pending/" + profile)
             guard self.pairingKey != nil else {
-                self.disconnect(peer, message: "Porthole couldn’t prepare a pairing key. Check the iPhone Keychain and retry.")
+                self.disconnect(peer, message: "Couldn’t prepare a pairing key. Check the iPhone Keychain and retry.")
                 return
             }
             self.transportPeer = peer
@@ -1890,7 +1904,7 @@ final class PullClient: ObservableObject {
                   PairingCredential.save(String(decoding: data, as: UTF8.self), for: self.savedPeerKey) else {
                 self.queue.async {
                     guard self.transportPeer?.id == peer.id else { return }
-                    self.disconnect(peer, message: "Porthole couldn’t save the verified pairing. Retrying…")
+                    self.disconnect(peer, message: "Couldn’t save the verified pairing. Retrying…")
                 }
                 return
             }
@@ -2844,7 +2858,7 @@ final class PullClient: ObservableObject {
                 try incomingStore.markImported(path)
                 historyStore.completeIncomingImport(file.id)
             } catch {
-                reportHistory("A received file was saved. Porthole will retry adding it to Activity.")
+                reportHistory("File saved. It will be added to Activity when the import succeeds.")
             }
         }
     }

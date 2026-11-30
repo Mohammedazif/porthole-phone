@@ -99,8 +99,7 @@ final class ShareViewController: UIViewController {
     /// Once a send starts, its files stay bound to that PC (retry goes there too).
     private var sendAttempted = false
 
-    // Porthole's own card over the sharing app: it opens at half height, drags
-    // up to full height, and drags down (or a tap outside) to cancel.
+    // Porthole's own card over the sharing app, with half- and full-height positions.
     private let dim = UIView()
     private let card = UIView()
     private var cardTop: NSLayoutConstraint?
@@ -145,16 +144,20 @@ final class ShareViewController: UIViewController {
             dragStart = top.constant
         case .changed:
             top.constant = max(fullTop, dragStart + pan.translation(in: view).y)
-        case .ended, .cancelled:
+        case .ended:
             dragging = false
             let velocity = pan.velocity(in: view).y
             if top.constant > halfTop + 90 || (velocity > 900 && !expanded) {
+                if sendingNow { placeCard(expanded: expanded, animated: true) }
                 close()
             } else if velocity < -500 || top.constant < (halfTop + fullTop) / 2 {
                 placeCard(expanded: true, animated: true)
             } else {
                 placeCard(expanded: false, animated: true)
             }
+        case .cancelled:
+            dragging = false
+            placeCard(expanded: expanded, animated: true)
         default:
             break
         }
@@ -193,10 +196,7 @@ final class ShareViewController: UIViewController {
                 self.leftWhileSending = false
                 if self.readyToSend, !self.finished, !self.closing {
                     DiagnosticLog.note("share sheet: back from another app; continuing the send")
-                    self.readyToSend = false
-                    self.sendingNow = true
-                    self.configureButton("Cancel sending", enabled: true, secondary: true)
-                    self.transfer?.send()
+                    self.beginSending()
                 }
             }
         ]
@@ -205,7 +205,7 @@ final class ShareViewController: UIViewController {
         dim.backgroundColor = UIColor.black.withAlphaComponent(0.35)
         dim.alpha = 0
         dim.isAccessibilityElement = true
-        dim.accessibilityLabel = "Cancel sending"
+        dim.accessibilityLabel = "Close Porthole"
         dim.accessibilityTraits = .button
         dim.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(close)))
         dim.translatesAutoresizingMaskIntoConstraints = false
@@ -406,7 +406,7 @@ final class ShareViewController: UIViewController {
         started = true
         UIView.animate(withDuration: 0.25) { self.dim.alpha = 1 }
         guard TrustedPeerStore.available else {
-            status.text = "This install did not grant Share access to the Porthole App Group."
+            status.text = "This installation can’t access shared transfer storage."
             finished = true
             configureButton("Done", enabled: true)
             return
@@ -476,6 +476,7 @@ final class ShareViewController: UIViewController {
                                      }, onAction: { [weak self] title, retry in
                                          guard let self, self.reviewToken == token, !self.closing else { return }
                                          self.sendingNow = false
+                                         self.isModalInPresentation = false
                                          self.readyToSend = retry
                                          self.finished = !retry
                                          self.statusDot.isHidden = title != "Done"
@@ -520,17 +521,7 @@ final class ShareViewController: UIViewController {
     @objc private func sendTapped() {
         if finished { close(); return }
         if sendingNow {
-            let ask = UIAlertController(title: "Cancel sending?",
-                                        message: "Items already sent stay on the PC. The rest is deleted from it.",
-                                        preferredStyle: .alert)
-            ask.addAction(UIAlertAction(title: "Keep Sending", style: .cancel))
-            ask.addAction(UIAlertAction(title: "Cancel Sending", style: .destructive) { [weak self] _ in
-                guard let self, self.sendingNow else { return }
-                self.sendingNow = false
-                self.button.isEnabled = false
-                self.transfer?.stopSending()
-            })
-            present(ask, animated: true)
+            confirmCancelSending()
             return
         }
         if handingOff {
@@ -539,16 +530,41 @@ final class ShareViewController: UIViewController {
             return
         }
         guard readyToSend else { return }
+        beginSending()
+    }
+
+    private func beginSending() {
         readyToSend = false
         sendingNow = true
         sendAttempted = true
+        isModalInPresentation = true
         configureButton("Cancel sending", enabled: true, secondary: true)
         updateDestinationMenu()
         transfer?.send()
     }
 
+    private func confirmCancelSending() {
+        guard button.isEnabled, presentedViewController == nil else { return }
+        let sheet = UIAlertController(title: "Cancel sending?",
+                                      message: "Files already saved on the PC stay there. Unfinished copies are deleted.",
+                                      preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Cancel Sending", style: .destructive) { [weak self] _ in
+            guard let self, self.sendingNow else { return }
+            self.button.isEnabled = false
+            self.transfer?.stopSending()
+        })
+        sheet.addAction(UIAlertAction(title: "Keep Sending", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = button
+        sheet.popoverPresentationController?.sourceRect = button.bounds
+        present(sheet, animated: true)
+    }
+
     @objc private func close() {
         guard !closing else { return }
+        if sendingNow {
+            confirmCancelSending()
+            return
+        }
         closing = true
         transfer?.cancel()
         cardTop?.constant = view.bounds.height
@@ -703,7 +719,7 @@ final class ShareViewController: UIViewController {
         } else {
             noticeTitle.text = "These items are too large to send from here"
         }
-        noticeBody.text = "Send with Porthole instead. You can leave Porthole while it sends."
+        noticeBody.text = "You can leave Porthole while it sends."
         notice.isHidden = false
         status.text = "Paired PC"
         handingOff = true
@@ -829,7 +845,7 @@ private final class ShareTransfer {
                 return
             }
             guard let batch = self.journalBatch, var manifest = self.manifest else {
-                self.fail("Porthole could not locate the prepared files.", retry: false)
+                self.fail("Couldn’t locate the prepared files.", retry: false)
                 return
             }
             self.sendStarted = true
@@ -860,22 +876,23 @@ private final class ShareTransfer {
         queue.async {
             let sending = self.connection != nil && !self.stopped && (self.manifest?.pendingCount ?? 0) > 0
             let next = self.files.indices.first { !self.acknowledged.contains($0) }.map { self.files[$0].name }
+            let batchID = self.journalBatch?.id
             if !self.sendStarted {
                 try? self.journalBatch?.discard()
                 self.journalBatch = nil
             }
             self.stop()
-            guard sending, let next else { return }
-            Self.postPaused(next)
+            guard sending, let next, let batchID else { return }
+            Self.postPaused(next, batchID: batchID)
         }
     }
 
-    private static func postPaused(_ next: String) {
+    private static func postPaused(_ next: String, batchID: UUID) {
         let content = UNMutableNotificationContent()
         content.title = "Sending paused"
         content.body = "Tap to continue sending \(next) in Porthole."
         content.sound = .default
-        content.userInfo = ["porthole.send": "resume"]
+        content.userInfo = ["porthole.send": "resume", "porthole.send.batch": batchID.uuidString]
         content.threadIdentifier = "porthole.send"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.send.resume",
                                                                     content: content, trigger: nil))
@@ -886,21 +903,23 @@ private final class ShareTransfer {
     /// Porthole, from where it stopped.
     func hostLeft() {
         queue.async {
-            guard self.connection != nil, !self.stopped, self.awayWait == nil else { return }
+            guard self.connection != nil || self.savedPCSearch != nil,
+                  !self.stopped, self.awayWait == nil else { return }
             let wait = DispatchSemaphore(value: 0)
             self.awayWait = wait
             DiagnosticLog.note("share sheet: the person left mid-send; asking iOS for time")
             ProcessInfo.processInfo.performExpiringActivity(withReason: "Sending files to the PC") { expired in
                 if expired {
-                    let next: String? = self.queue.sync {
-                        guard self.connection != nil, !self.stopped else { return nil }
-                        return self.files.indices.first { !self.acknowledged.contains($0) }.map { self.files[$0].name }
+                    self.queue.sync {
+                        guard self.awayWait === wait, !self.stopped,
+                              let batchID = self.journalBatch?.id,
+                              let next = self.files.indices.first(where: { !self.acknowledged.contains($0) }) else { return }
+                        let name = self.files[next].name
+                        DiagnosticLog.note("share sheet: iOS ended background time; pausing the send")
+                        // Release Share's batch lock before Porthole can open the notice.
+                        self.fail("Sending paused. Open Porthole to continue.", retry: false)
+                        Self.postPaused(name, batchID: batchID)
                     }
-                    if let next {
-                        DiagnosticLog.note("share sheet: iOS stopped the send in the background")
-                        Self.postPaused(next)
-                    }
-                    wait.signal()
                     return
                 }
                 _ = wait.wait(timeout: .now() + 600)
@@ -927,7 +946,7 @@ private final class ShareTransfer {
             fail("Choose between 1 and 500 files to share.", retry: false); return
         }
         guard let journal = OutboundTransferJournal.shared() else {
-            fail("Porthole could not open its shared file transfer storage.", retry: false); return
+            fail("Couldn’t open shared transfer storage.", retry: false); return
         }
         do {
             let batch = try journal.makeBatch(for: peer)
@@ -941,7 +960,7 @@ private final class ShareTransfer {
     private func collect(_ providers: [NSItemProvider], at index: Int, in directory: URL, remaining: Int64) {
         guard !stopped, !preparation.cancelled else { return }
         guard let batch = journalBatch else {
-            fail("Porthole could not keep the prepared files.", retry: false); return
+            fail("Couldn’t keep the prepared files.", retry: false); return
         }
         guard index < providers.count else {
             if !handoffs.isEmpty {
@@ -975,7 +994,7 @@ private final class ShareTransfer {
                 self.manifest = reviewed
                 protocolVersion = reviewed.version
             }
-            catch { fail("Porthole could not save the transfer for retry.", retry: false); return }
+            catch { fail("Couldn’t save the transfer for retry.", retry: false); return }
             let staged = files
             DispatchQueue.main.async { self.onFiles(staged) }
             return
@@ -1108,14 +1127,14 @@ private final class ShareTransfer {
         queue.async {
             let items = self.handoffs
             guard let container = PortholeAppGroup.containerURL, !items.isEmpty else {
-                self.fail("Porthole could not take these items. Send them from Porthole instead.", retry: false)
+                self.fail("Couldn’t prepare these items. Open Porthole to send them.", retry: false)
                 return
             }
             let record = ShareHandoff(id: UUID(), date: Date(),
                                       items: items.map { ShareHandoff.Item(name: $0.name, bytes: $0.bytes) })
             do { try ShareHandoff.save(record, in: container) }
             catch {
-                self.fail("Porthole could not take these items. Send them from Porthole instead.", retry: false)
+                self.fail("Couldn’t prepare these items. Open Porthole to send them.", retry: false)
                 return
             }
             let content = UNMutableNotificationContent()
@@ -1365,7 +1384,7 @@ private final class ShareTransfer {
         let index = batch[cursor]
         let item = files[index]
         guard let journal = ShareReceiptJournal.shared(), let batch = journalBatch, var manifest else {
-            fail("The PC saved this file. Porthole could not record the receipt. Retry to check it again.")
+            fail("The PC saved this file. The receipt couldn’t be recorded on this iPhone. Retry to confirm the transfer.")
             return
         }
         do {
@@ -1376,7 +1395,7 @@ private final class ShareTransfer {
             manifest.files[index].sent = true
             try batch.save(manifest)
         } catch {
-            fail("The PC saved this file. Porthole could not record the receipt. Retry to check it again.")
+            fail("The PC saved this file. The receipt couldn’t be recorded on this iPhone. Retry to confirm the transfer.")
             return
         }
         self.manifest = manifest
@@ -1489,7 +1508,6 @@ private final class ShareTransfer {
     }
 
     private func sent(sessionClosed: Bool) {
-        endAway()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.send.resume"])
         let destination = peer.name
         let count = files.count
@@ -1502,6 +1520,7 @@ private final class ShareTransfer {
 
     private func stop() {
         stopped = true
+        endAway()
         preparation.cancel()
         disconnect()
         scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }

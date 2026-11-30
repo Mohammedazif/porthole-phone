@@ -442,7 +442,7 @@ final class OutboundFileSender: ObservableObject {
                     TrustedPeerTransport.authenticate(connection: connection, peer: current) { authorized in
                         self.queue.async {
                             guard self.generation == token, self.link === connection else { return }
-                            guard authorized else { self.fail("The PC did not authorize this transfer. Reconnect in Porthole and retry."); return }
+                            guard authorized else { self.fail("The PC did not authorize this transfer. Reconnect to the PC and retry."); return }
                             guard let verified = self.verifiedPeer, verified.samePairing(as: current) else {
                                 self.fail("The paired PC changed before the transfer started."); return
                             }
@@ -451,7 +451,7 @@ final class OutboundFileSender: ObservableObject {
                             }
                         }
                     }
-                } else if case .failed = state { self.fail("PC connection lost. Connect Porthole on both devices and retry.") }
+                } else if case .failed = state { self.fail("Connection lost. Open Porthole on the PC, then reconnect.") }
             }
             connection.start(queue: self.queue)
         }
@@ -589,7 +589,7 @@ final class OutboundFileSender: ObservableObject {
         activeIndex = nil
         activeDone = 0
         guard let journalBatch, var manifest else {
-            fail("The PC saved this file. Porthole could not record the receipt. Retry to check it again.")
+            fail("The PC saved this file. The receipt couldn’t be recorded on this iPhone. Retry to confirm the transfer.")
             return
         }
         do {
@@ -601,7 +601,7 @@ final class OutboundFileSender: ObservableObject {
             manifest.files[index].sent = true
             try journalBatch.save(manifest)
         } catch {
-            fail("The PC saved this file. Porthole could not record the receipt. Retry to check it again.")
+            fail("The PC saved this file. The receipt couldn’t be recorded on this iPhone. Retry to confirm the transfer.")
             return
         }
         self.manifest = manifest

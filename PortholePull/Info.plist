@@ -42,13 +42,13 @@
 	<key>PortholeDeviceNameEntitlementsSuffix</key>
 	<string>$(PORTHOLE_DEVICE_NAME_ENTITLEMENTS_SUFFIX)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Porthole uses your local network to connect to your PC for screen sharing, file transfers, and clipboard synchronization.</string>
+	<string>Connect to your PC on the local network for screen sharing, file transfers, and clipboard sync.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Porthole uses the camera to scan the connection QR code displayed on your PC.</string>
+	<string>Scan the connection QR code displayed on your PC.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Porthole saves received photos and videos to your photo library when you select Save to Photos.</string>
+	<string>Save received photos and videos to your library when you select Save to Photos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Porthole accesses your photo library to identify photos and videos displayed on your PC and to send the photos and videos you choose to your PC.</string>
+	<string>Find the photos and videos shown on your PC and send the items you choose.</string>
 	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

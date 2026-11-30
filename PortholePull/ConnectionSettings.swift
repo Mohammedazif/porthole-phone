@@ -50,7 +50,7 @@ struct ConnectionSettings: View {
             }
         }
         .background { if verifiesBluetooth { BluetoothAutoVerification(client: client, available: true) } }
-        .alert("Porthole", isPresented: Binding(
+        .alert("Accessibility Settings", isPresented: Binding(
             get: { settingsHelp != nil },
             set: { if !$0 { settingsHelp = nil } }
         )) {

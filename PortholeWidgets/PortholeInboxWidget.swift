@@ -48,7 +48,7 @@ struct PortholeInboxWidget: Widget {
             PortholeInboxWidgetView(entry: entry)
         }
         .configurationDisplayName("Porthole")
-        .description("See new PC files and open Porthole’s sharing, file, and clipboard controls.")
+        .description("See new PC files and open sharing, file, and clipboard controls.")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryInline, .accessoryCircular, .accessoryRectangular])
     }
 }
@@ -139,7 +139,7 @@ private struct PortholeInboxWidgetView: View {
     private var inlineTitle: String {
         switch summary {
         case .unread(let count): return "\(WidgetInboxSummary.displayCount(count)) new"
-        case .pair: return "Pair Porthole"
+        case .pair: return "Pair a PC"
         case .receiving: return "Transfer started"
         case .transferStatusUnknown: return "View transfer"
         case .transferNeedsAttention: return "Check transfer"
