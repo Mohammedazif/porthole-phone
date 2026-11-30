@@ -1558,7 +1558,7 @@ struct ContentView: View {
 
     private var transferStorage: some View {
         let showsSends = !fileSender.pendingBatches.isEmpty || fileSender.unlistedSends.count > 0
-        List {
+        return List {
             Section {
                 Button("Clear cache", systemImage: "trash") {
                     client.clearCache {
