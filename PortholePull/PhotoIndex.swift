@@ -370,7 +370,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let first = Self.decide(ranked, min: PictureHash.gradientMin)
         guard let top = ranked.first else { return first }
         let runner = ranked.count > 1 ? ranked[1].score : -1
-        if first.id != nil, top.score >= 0.92, top.score - runner >= 0.10 { return first }
+        if detail == nil, first.id != nil, top.score >= 0.92, top.score - runner >= 0.10 { return first }
         guard top.score >= 0.4 else { return first }
         let close = ranked.prefix(8).filter { $0.score >= top.score - 0.15 }
         let side = detail != nil ? PictureHash.detailSide : PictureHash.thumbSide
@@ -409,11 +409,11 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let minimum = detail != nil ? PictureHash.detailMin : PictureHash.gradientMin
         let closer = Self.decide(refined, min: minimum)
         let note = first.note + " detail " + closer.note
-        if closer.id != nil { return (closer.id, note, []) }
-        // The first pick stands only when the sharper look still puts it first, clearly.
-        if let id = first.id, let best = refined.first, best.id == top.id, best.score >= 0.5,
-           best.score - (refined.count > 1 ? refined[1].score : -1) >= 0.05 {
-            return (id, note + " kept", [])
+        if let id = closer.id, let best = refined.first {
+            // Weak detail matches between similar screenshots need a choice.
+            if best.score >= 0.85 { return (id, note, []) }
+            let choices = [id] + refined.filter { $0.id != id && $0.score >= minimum - 0.15 }.prefix(2).map(\.id)
+            return (nil, note + " confirm", choices)
         }
         let choices = closer.choices.isEmpty ? first.choices : closer.choices
         return (nil, note + (first.id != nil ? " unconfirmed" : ""), choices)

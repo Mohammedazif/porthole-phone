@@ -2137,19 +2137,19 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer) {
+    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer, edited: Bool = false) {
         choicePending = true
         DispatchQueue.main.async {
             guard self.fileSendPeer?.id == peer.id else { return }
             self.choiceIDs = ids
-            self.status = ids.count == 1 ? "Confirm transfer of the unedited original." : "Select the original to transfer."
+            self.status = edited ? "Confirm transfer of the unedited original." : "Select the original to transfer."
             // The person is dragging on the PC, likely in Photos: ask where
             // they'll see it. Opening Porthole shows the choice.
             guard UIApplication.shared.applicationState != .active, PhoneNotice.enabled else { return }
             let content = UNMutableNotificationContent()
             content.title = ids.count == 1 ? "Send the original to \(self.computerName)?" : "Choose the photo to send"
-            content.body = ids.count == 1 ? "This item was edited. Tap to send its original."
-                                          : "Some photos look alike. Tap to choose the one to send to \(self.computerName)."
+            content.body = edited ? "This item was edited. Tap to send its original."
+                                  : "Tap to check the photo before sending it to \(self.computerName)."
             content.sound = .default
             content.threadIdentifier = "porthole.drag"
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.drag.choose",
@@ -2182,7 +2182,7 @@ final class PullClient: ObservableObject {
         }
         let resources = PHAssetResource.assetResources(for: asset)
         if !approved, resources.contains(where: { $0.type == .adjustmentData || $0.type == .adjustmentBasePhoto || $0.type == .adjustmentBaseVideo }) {
-            askToSendOriginal([asset.localIdentifier], to: peer)
+            askToSendOriginal([asset.localIdentifier], to: peer, edited: true)
             return
         }
         let type: PHAssetResourceType = asset.mediaType == .video ? .video : .photo

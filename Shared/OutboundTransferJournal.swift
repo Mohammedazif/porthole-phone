@@ -83,7 +83,9 @@ struct OutboundTransferJournal {
             var pending = try journal.pendingFiles(for: selection.destination, version: version, excluding: id)
             for index in selection.files.indices {
                 let file = selection.files[index]
-                guard let match = pending.firstIndex(where: { previous in
+                // A version 4 draft can defer its checksum until upload. In
+                // that case resume through the saved batch and its original ID.
+                guard !file.digest.isEmpty, let match = pending.firstIndex(where: { previous in
                     previous.bytes == file.bytes && previous.digest == file.digest &&
                     (previous.name == file.name || (file.generatedName == true &&
                         (previous.generatedName == true || previous.name.range(
@@ -167,10 +169,20 @@ struct OutboundTransferJournal {
         }
     }
 
-    func openPending(for peer: TrustedPeer) -> (Batch, OutboundTransferManifest)? {
+    func pendingBatches() -> [OutboundTransferManifest] {
+        (try? withCatalog {
+            try batches().sorted { modified(at: $0.1) > modified(at: $1.1) }.compactMap { id, url in
+                guard !expired(url), !isRevoked(url), var queued = manifest(in: url, id: id) else { return nil }
+                applyReceipts(to: &queued)
+                return queued.pendingCount > 0 ? queued : nil
+            }
+        }) ?? []
+    }
+
+    func openPending(for peer: TrustedPeer, id selected: UUID? = nil) -> (Batch, OutboundTransferManifest)? {
         try? withCatalog {
             let available = try batches().sorted { modified(at: $0.1) > modified(at: $1.1) }
-            for (id, url) in available where !expired(url) && !isRevoked(url) {
+            for (id, url) in available where (selected == nil || selected == id) && !expired(url) && !isRevoked(url) {
                 guard let batch = Batch(folder: url, id: id, journal: self), let manifest = batch.load(),
                       manifest.pendingCount > 0, manifest.destination.samePairing(as: peer) else { continue }
                 return (batch, manifest)
@@ -300,12 +312,13 @@ struct OutboundTransferJournal {
               batch.id == id, batch.destination.channelTicket == nil,
               !batch.files.isEmpty, batch.files.count <= TransferStaging.maxItems,
               Set(batch.files.map(\.id)).count == batch.files.count,
-              batch.version.map({ $0 == 2 || $0 == 3 }) ?? true,
+              batch.version.map({ (2...4).contains($0) }) ?? true,
               batch.files.allSatisfy({
                   !$0.name.isEmpty && !$0.name.hasPrefix(".") && $0.name.utf8.count <= 200 &&
                   !$0.name.contains("/") && !$0.name.contains("\\") && !$0.name.contains(":") &&
                   !$0.name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) &&
-                  $0.bytes > 0 && TrustedPeer.isChannelTicket($0.digest)
+                  $0.bytes > 0 && (TrustedPeer.isChannelTicket($0.digest) ||
+                    ($0.digest.isEmpty && (batch.version == nil || batch.version == 4)))
               }) else { return nil }
         return batch
     }

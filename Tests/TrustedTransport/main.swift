@@ -239,4 +239,20 @@ let freedSlot = try outbound.makeBatch(for: firstPeer)
 try freedSlot.discard()
 for draft in drafts { try draft.discard() }
 
+let deferredChecksumVersions: [Int?] = [nil, 4]
+for version in deferredChecksumVersions {
+    var pending: OutboundTransferJournal.Batch? = try outbound.makeBatch(for: firstPeer)
+    try pending!.reserve(10)
+    let id = pending!.id
+    try pending!.save(.init(id: id, destination: firstPeer.remembered,
+                            files: [.init(id: UUID(), name: "Video.mp4", bytes: 10, digest: "", sent: false)],
+                            version: version))
+    pending = nil
+    require(outbound.pendingBatches().map(\.id) == [id], "Pending sends must show version 4 files before their end-of-transfer checksum")
+    let (batch, restored) = outbound.openPending(for: newSession, id: id)!
+    require(restored.version == version && restored.files[0].digest.isEmpty, "Resuming must preserve the transfer version and deferred checksum")
+    try batch.discard()
+    require(outbound.pendingBatches().isEmpty, "Discard must free the pending slot")
+}
+
 print("Trusted transport and incoming receipt tests passed")

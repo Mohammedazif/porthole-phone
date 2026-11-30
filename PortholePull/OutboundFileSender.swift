@@ -25,9 +25,9 @@ final class OutboundFileSender: ObservableObject {
         [PortholeAppGroup.containerURL, privateContainer].compactMap { $0 }
     }
 
-    private static func pending(for peer: TrustedPeer) -> (OutboundTransferJournal.Batch, OutboundTransferManifest)? {
+    private static func pending(for peer: TrustedPeer, id: UUID? = nil) -> (OutboundTransferJournal.Batch, OutboundTransferManifest)? {
         for container in storageContainers {
-            if let pending = OutboundTransferJournal(container: container).openPending(for: peer) { return pending }
+            if let pending = OutboundTransferJournal(container: container).openPending(for: peer, id: id) { return pending }
         }
         return nil
     }
@@ -47,6 +47,7 @@ final class OutboundFileSender: ObservableObject {
     @Published private(set) var progress: Double = 0
     @Published private(set) var message = ""
     @Published private(set) var pendingCount = 0
+    @Published private(set) var pendingBatches: [OutboundTransferManifest] = []
     /// The item being sent, how far into it, and the whole send in bytes.
     @Published private(set) var activeItemID: UUID?
     @Published private(set) var activeFraction: Double = 0
@@ -302,16 +303,26 @@ final class OutboundFileSender: ObservableObject {
             if self.link != nil, let peer, let destination = self.destination, !destination.samePairing(as: peer) {
                 self.fail("The PC changed. Choose the files again to send them to this PC.")
             }
-            let count = peer.flatMap { Self.pending(for: $0)?.1.pendingCount } ?? 0
-            DispatchQueue.main.async { self.pendingCount = count }
+            self.publishPending()
         }
     }
 
-    func restorePending(for peer: TrustedPeer) {
+    private func publishPending() {
+        let pending = Self.storageContainers.flatMap { OutboundTransferJournal(container: $0).pendingBatches() }
+        let count = verifiedPeer.map { peer in
+            pending.filter { $0.destination.samePairing(as: peer) }.reduce(0) { $0 + $1.pendingCount }
+        } ?? 0
+        DispatchQueue.main.async {
+            self.pendingBatches = pending
+            self.pendingCount = count
+        }
+    }
+
+    func restorePending(for peer: TrustedPeer, id: UUID? = nil) {
         queue.async {
             guard self.link == nil else { return } // sending now: keep it
             self.cleanUp()
-            guard let (batch, manifest) = Self.pending(for: peer) else {
+            guard let (batch, manifest) = Self.pending(for: peer, id: id) else {
                 self.publish(.failed, message: "This transfer is unavailable or open in another Porthole window.")
                 return
             }
@@ -325,6 +336,24 @@ final class OutboundFileSender: ObservableObject {
                      bytes: file.bytes, digest: file.digest, sent: file.sent, source: file.source ?? .staged)
             }
             self.publish(.failed, message: "")
+        }
+    }
+
+    func discardPendingBatch(_ selected: OutboundTransferManifest, completion: @escaping (Bool) -> Void) {
+        queue.async {
+            let removed: Bool
+            if let (batch, current) = Self.pending(for: selected.destination, id: selected.id),
+               (try? batch.discard()) != nil {
+                if let peer = self.verifiedPeer, peer.samePairing(as: current.destination),
+                   peer.receiveVersion >= 4, peer.channelTicket != nil {
+                    TransferDrop.send(current.files.filter { !$0.sent }.map(\.id), to: peer)
+                }
+                removed = true
+            } else {
+                removed = false
+            }
+            self.publishPending()
+            DispatchQueue.main.async { completion(removed) }
         }
     }
 

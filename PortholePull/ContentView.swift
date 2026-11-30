@@ -87,6 +87,7 @@ struct ContentView: View {
     @State private var renamingPC: SavedPC?
     @State private var renameDraft = ""
     @State private var forgettingPC: SavedPC?
+    @State private var discardingSend: OutboundTransferManifest?
 
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
@@ -349,13 +350,13 @@ struct ContentView: View {
         case .photoChoice(let peer, let ids):
             choiceSheet(peer: peer, ids: ids)
         case .received(let item):
-            FilePreviewSheet(name: item.name, url: item.url, folderName: item.folderName,
+            FilePreviewSheet(name: item.name, url: item.url, incoming: true,
                              activityID: item.referenceID, keep: item)
         case .sent(let record, let original, let error):
             if let original, let player = original.player {
                 SentVideoPreview(original: original, player: player)
             } else {
-                FilePreviewSheet(name: record.title, url: original?.url, folderName: nil,
+                FilePreviewSheet(name: record.title, url: original?.url, incoming: false,
                                  activityID: record.id, keep: original, unavailable: error)
             }
         case .saveFolder:
@@ -441,7 +442,7 @@ struct ContentView: View {
                 case .success(let url):
                     client.markReceivedRead(reference.id)
                     if client.arrival?.reference?.id == reference.id { client.clearArrival() }
-                    showSheet(.received(ReceivedFile(url: url, name: reference.name, folderName: reference.folderName,
+                    showSheet(.received(ReceivedFile(url: url, name: reference.name,
                                                      referenceID: reference.id, release: client.releaseReceivedPreview)))
                 case .failure(let error): actionError = error.localizedDescription
                 }
@@ -1457,6 +1458,18 @@ struct ContentView: View {
             }
 
             Section {
+                NavigationLink {
+                    pendingSends
+                } label: {
+                    LabeledContent {
+                        if !fileSender.pendingBatches.isEmpty { Text("\(fileSender.pendingBatches.count)") }
+                    } label: {
+                        Label("Pending sends", systemImage: "arrow.up.circle")
+                    }
+                }
+            }
+
+            Section {
                 Toggle(isOn: Binding(
                     get: {
                         client.fileNotificationsEnabled &&
@@ -1529,6 +1542,47 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .background(phoneBackground)
         .navigationTitle("Settings")
+    }
+
+    private var pendingSends: some View {
+        List {
+            if fileSender.pendingBatches.isEmpty {
+                ContentUnavailableView("No pending sends", systemImage: "arrow.up.circle")
+            }
+            ForEach(fileSender.pendingBatches, id: \.id) { batch in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(batch.pendingCount == 1 ? batch.files.first(where: { !$0.sent })?.name ?? "1 file"
+                                                 : "\(batch.pendingCount) files")
+                        .font(.headline)
+                    Text("To \(batch.destination.name)").font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 20) {
+                        if let peer = client.fileSendPeer, peer.samePairing(as: batch.destination) {
+                            Button("Resume") {
+                                fileSender.restorePending(for: peer, id: batch.id)
+                                showSheet(.sendReview(peer))
+                            }
+                            .disabled(fileSender.phase == .sending)
+                        }
+                        Button("Discard", role: .destructive) { discardingSend = batch }
+                            .disabled(fileSender.phase == .sending)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+        .navigationTitle("Pending sends")
+        .task { fileSender.refreshPending(for: client.fileSendPeer) }
+        .confirmationDialog("Discard this transfer?", isPresented: Binding(
+            get: { discardingSend != nil }, set: { if !$0 { discardingSend = nil } }
+        ), titleVisibility: .visible, presenting: discardingSend) { batch in
+            Button("Discard transfer", role: .destructive) {
+                fileSender.discardPendingBatch(batch) { removed in
+                    if !removed { actionError = "This transfer is unavailable or still open in Share." }
+                }
+            }
+        } message: { _ in
+            Text("Files already saved on the PC stay there.")
+        }
     }
 
     private var manualEntry: some View {
@@ -1771,14 +1825,12 @@ private final class ReceivedFile: Identifiable {
     let id = UUID()
     let url: URL
     let name: String
-    let folderName: String
     let referenceID: UUID
     private let release: (URL) -> Void
 
-    init(url: URL, name: String, folderName: String, referenceID: UUID, release: @escaping (URL) -> Void) {
+    init(url: URL, name: String, referenceID: UUID, release: @escaping (URL) -> Void) {
         self.url = url
         self.name = name
-        self.folderName = folderName
         self.referenceID = referenceID
         self.release = release
     }
@@ -1790,7 +1842,7 @@ private final class ReceivedFile: Identifiable {
 private struct FilePreviewSheet: View {
     let name: String
     let url: URL?
-    let folderName: String?
+    let incoming: Bool
     let activityID: UUID
     let keep: AnyObject?
     var unavailable: String? = nil
@@ -1798,10 +1850,20 @@ private struct FilePreviewSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var preview: UIImage?
     @State private var action: FileAction?
+    @State private var archive: ZIPPreview?
+    @State private var archiveRead = false
+    @State private var openingEntry: Int?
+    @State private var entryFailed = false
 
-    private enum FileAction: String, Identifiable {
-        case share, export
-        var id: String { rawValue }
+    private enum FileAction: Identifiable {
+        case share, export, archiveEntry(SentOriginal)
+        var id: String {
+            switch self {
+            case .share: "share"
+            case .export: "export"
+            case .archiveEntry: "archive-entry"
+            }
+        }
     }
 
     private var fileExtension: String { (name as NSString).pathExtension.lowercased() }
@@ -1838,14 +1900,7 @@ private struct FilePreviewSheet: View {
         .presentationDetents(detents)
     }
 
-    private var detents: Set<PresentationDetent> { previewURL != nil ? [.large] : [.medium, .large] }
-
-    private var detailMessage: String {
-        if let unavailable { return unavailable }
-        if fileExtension == "zip" { return "Open the ZIP in Files to extract its contents." }
-        if ["exe", "msi", "dll"].contains(fileExtension) { return "This file can be opened on Windows." }
-        return "iOS can’t preview this format. Use Open In to choose an app."
-    }
+    private var detents: Set<PresentationDetent> { previewURL != nil || fileExtension == "zip" ? [.large] : [.medium, .large] }
 
     private var details: some View {
         NavigationStack {
@@ -1870,16 +1925,13 @@ private struct FilePreviewSheet: View {
                         .font(.headline)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
-                    Text(detailMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    if let folderName {
-                        Text("Saved in \(folderName).")
-                            .font(.footnote)
+                    if let unavailable {
+                        Text(unavailable)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
+                    if fileExtension == "zip", url != nil { archiveContents }
                     if url != nil {
                         GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: true) {
                             action = .share
@@ -1894,24 +1946,103 @@ private struct FilePreviewSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle(folderName == nil ? "Sent file" : "Received file")
+            .navigationTitle(incoming ? "Received file" : "Sent file")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
         .sheet(item: $action) { action in
-            if let url {
-                switch action {
-                case .share: ActivitySheet(url: url, keep: keep)
-                case .export: ExportPicker(url: url, keep: keep)
-                }
+            switch action {
+            case .share:
+                if let url { ActivitySheet(url: url, keep: keep) }
+            case .export:
+                if let url { ExportPicker(url: url, keep: keep) }
+            case .archiveEntry(let entry):
+                if let url = entry.url { QuickLookFile(url: url, keep: entry) }
             }
         }
+        .alert("Couldn’t preview this file", isPresented: $entryFailed) { Button("OK", role: .cancel) {} }
         .task(id: activityID) {
+            if fileExtension == "zip", let url {
+                let contents = await Task.detached { [keep] in withExtendedLifetime(keep) { try? ZIPPreview.read(url) } }.value
+                if !Task.isCancelled { archive = contents; archiveRead = true }
+                return
+            }
             var thumbnail = await ActivityThumbs.image(for: activityID)
             if thumbnail == nil, let url { thumbnail = await ActivityThumbs.thumbnail(of: url) }
             if !Task.isCancelled { preview = thumbnail }
+        }
+    }
+
+    @ViewBuilder
+    private var archiveContents: some View {
+        if let archive {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Contents").font(.headline)
+                if archive.entries.isEmpty { Text("Empty archive").foregroundStyle(.secondary) }
+                LazyVStack(spacing: 0) {
+                    ForEach(archive.entries) { entry in
+                        if canPreview(entry) {
+                            Button { previewEntry(entry) } label: { archiveRow(entry, openable: true) }
+                                .buttonStyle(.plain)
+                                .disabled(openingEntry != nil)
+                        } else {
+                            archiveRow(entry, openable: false)
+                        }
+                        Divider()
+                    }
+                }
+                if archive.count > archive.entries.count {
+                    Text("Showing \(archive.entries.count) of \(archive.count) entries").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } else if archiveRead {
+            Text("Archive contents unavailable").font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            ProgressView("Reading archive")
+        }
+    }
+
+    private func archiveRow(_ entry: ZIPPreview.Entry, openable: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: entry.isFolder ? "folder" : "doc").foregroundStyle(.secondary)
+            Text(entry.path).lineLimit(2)
+            Spacer()
+            if openingEntry == entry.id { ProgressView() }
+            else if openable { Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary) }
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func canPreview(_ entry: ZIPPreview.Entry) -> Bool {
+        let ext = (entry.path as NSString).pathExtension
+        guard entry.canRead, let type = UTType(filenameExtension: ext) else { return false }
+        return [.image, .text, .pdf, .audio, .movie].contains { type.conforms(to: $0) }
+    }
+
+    private func previewEntry(_ entry: ZIPPreview.Entry) {
+        guard let url, openingEntry == nil else { return }
+        openingEntry = entry.id
+        Task {
+            let item = await Task.detached { [keep] () -> SentOriginal? in
+                guard let data = withExtendedLifetime(keep, { try? ZIPPreview.contents(of: entry, in: url) }) else { return nil }
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let name = TransferFileName.make((entry.path as NSString).lastPathComponent, index: 0)
+                let preview = folder.appendingPathComponent(name)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                    try data.write(to: preview)
+                    return SentOriginal(name: name, url: preview) { try? FileManager.default.removeItem(at: folder) }
+                } catch {
+                    try? FileManager.default.removeItem(at: folder)
+                    return nil
+                }
+            }.value
+            openingEntry = nil
+            if let item, let url = item.url, QLPreviewController.canPreview(url as NSURL) { action = .archiveEntry(item) }
+            else { entryFailed = true }
         }
     }
 }
