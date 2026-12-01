@@ -156,11 +156,18 @@ struct ContentView: View {
                 UIAccessibility.post(notification: .announcement, argument: "\(arrival.name) received")
             }
         }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                index.requestAccessAndIndex()
+            } else {
+                index.refreshIfNeeded()
+            }
+        }
         .onAppear {
             client.bind(index: index)
             client.cameForward()
             fileSender.refreshPending(for: client.fileSendPeer)
-            index.refreshAuthorization()
             updateCapture()
             refreshBroadcast()
             openPendingNotice()
@@ -184,10 +191,6 @@ struct ContentView: View {
                 client.cameForward()
                 openRemoteFileAlert()
                 fileSender.refreshPending(for: client.fileSendPeer)
-                index.refreshAuthorization()
-                // With access already given, the saved index is ready at once
-                // for a drag from the PC; it never asks for access here.
-                index.refreshIfNeeded()
                 input.refresh()
                 updateCapture()
                 refreshBroadcast()
@@ -1979,9 +1982,10 @@ private struct FilePreviewSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var preview: UIImage?
     @State private var action: FileAction?
+    @State private var archivePreviewURL: URL?
 
     private enum FileAction: Identifiable {
-        case archive, share, export
+        case share, export
         var id: Self { self }
     }
 
@@ -2061,9 +2065,11 @@ private struct FilePreviewSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
-                    if url != nil {
+                    if let url {
                         if isZIP {
-                            GlassCapsuleButton(title: "Preview", systemImage: "eye", prominent: true) { action = .archive }
+                            GlassCapsuleButton(title: "Preview", systemImage: "eye", prominent: true) {
+                                archivePreviewURL = url
+                            }
                         }
                         GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: !isZIP) {
                             action = .share
@@ -2084,10 +2090,9 @@ private struct FilePreviewSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
+        .quickLookPreview($archivePreviewURL)
         .sheet(item: $action) { action in
             switch action {
-            case .archive:
-                if let url { ZIPArchivePreview(name: name, url: url, keep: keep) }
             case .share:
                 if let url { ActivitySheet(url: url, keep: keep) }
             case .export:
@@ -2099,121 +2104,6 @@ private struct FilePreviewSheet: View {
             var thumbnail = await ActivityThumbs.image(for: activityID)
             if thumbnail == nil, let url { thumbnail = await ActivityThumbs.thumbnail(of: url) }
             if !Task.isCancelled { preview = thumbnail }
-        }
-    }
-}
-
-private struct ZIPArchivePreview: View {
-    let name: String
-    let url: URL
-    let keep: AnyObject?
-    @Environment(\.dismiss) private var dismiss
-    @State private var archive: ZIPPreview?
-    @State private var archiveRead = false
-    @State private var openingEntry: ZIPPreview.Entry?
-    @State private var preview: SentOriginal?
-    @State private var entryFailed = false
-
-    var body: some View {
-        NavigationStack {
-            contents
-                .navigationTitle(name)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                }
-        }
-        .sheet(item: $preview) { item in
-            if let url = item.url { QuickLookFile(url: url, keep: item).ignoresSafeArea() }
-        }
-        .alert("Couldn’t preview this file", isPresented: $entryFailed) { Button("OK", role: .cancel) { } }
-        .task {
-            let result = await Task.detached { [url, keep] in
-                withExtendedLifetime(keep) { try? ZIPPreview.read(url) }
-            }.value
-            guard !Task.isCancelled else { return }
-            archive = result
-            archiveRead = true
-        }
-        .task(id: openingEntry?.id) {
-            if let openingEntry { await previewEntry(openingEntry) }
-        }
-    }
-
-    @ViewBuilder
-    private var contents: some View {
-        if let archive {
-            if archive.count == 0 {
-                ContentUnavailableView("Empty archive", systemImage: "doc.zipper")
-            } else {
-                List {
-                    Section {
-                        ForEach(archive.entries) { entry in
-                            if canPreview(entry) {
-                                Button { openingEntry = entry } label: { archiveRow(entry, openable: true) }
-                                    .buttonStyle(.plain)
-                                    .disabled(openingEntry != nil)
-                            } else {
-                                archiveRow(entry, openable: false)
-                            }
-                        }
-                    } header: {
-                        Text("Contents")
-                    } footer: {
-                        if archive.count > archive.entries.count {
-                            Text("Showing \(archive.entries.count) of \(archive.count) entries")
-                        }
-                    }
-                }
-            }
-        } else if archiveRead {
-            ContentUnavailableView("Archive contents unavailable", systemImage: "doc.zipper")
-        } else {
-            ProgressView("Reading archive")
-        }
-    }
-
-    private func archiveRow(_ entry: ZIPPreview.Entry, openable: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: entry.isFolder ? "folder" : "doc").foregroundStyle(.secondary)
-            Text(entry.path).lineLimit(2)
-            Spacer()
-            if openingEntry?.id == entry.id { ProgressView() }
-            else if openable { Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary) }
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-    }
-
-    private func canPreview(_ entry: ZIPPreview.Entry) -> Bool {
-        let ext = (entry.path as NSString).pathExtension
-        guard entry.canRead, let type = UTType(filenameExtension: ext) else { return false }
-        return [.image, .text, .pdf, .audio, .movie].contains { type.conforms(to: $0) }
-    }
-
-    private func previewEntry(_ entry: ZIPPreview.Entry) async {
-        let item = await Task.detached { [url, keep] () -> SentOriginal? in
-            guard let data = withExtendedLifetime(keep, { try? ZIPPreview.contents(of: entry, in: url) }) else { return nil }
-            let folder = FileManager.default.temporaryDirectory
-                .appendingPathComponent("porthole-zip-preview", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            let name = TransferFileName.make((entry.path as NSString).lastPathComponent, index: 0)
-            let preview = folder.appendingPathComponent(name)
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try data.write(to: preview)
-                return SentOriginal(name: name, url: preview) { try? FileManager.default.removeItem(at: folder) }
-            } catch {
-                try? FileManager.default.removeItem(at: folder)
-                return nil
-            }
-        }.value
-        guard !Task.isCancelled else { return }
-        openingEntry = nil
-        if let item, let url = item.url, QLPreviewController.canPreview(url as NSURL) {
-            preview = item
-        } else {
-            entryFailed = true
         }
     }
 }

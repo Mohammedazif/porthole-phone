@@ -59,10 +59,6 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         if observing { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
     }
 
-    func refreshAuthorization() {
-        noteAccess(PHPhotoLibrary.authorizationStatus(for: .readWrite))
-    }
-
     /// Warms the index when access was already given; never asks for it.
     /// Once ready it stays ready: library changes come from the change
     /// observer while Porthole runs, and from iOS's change history since the

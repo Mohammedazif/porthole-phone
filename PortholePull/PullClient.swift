@@ -2223,6 +2223,10 @@ final class PullClient: ObservableObject {
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-library-preparing",
                                             message: "Preparing your photo library. Check Photo access, then try again.")
             case .accessRequired:
+                if index.authorizationStatus == .notDetermined, self.foreground,
+                   UIApplication.shared.applicationState == .active {
+                    index.requestAccessAndIndex()
+                }
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-access-required",
                                             message: "Allow Photo access on your iPhone before identifying an original.")
             }
