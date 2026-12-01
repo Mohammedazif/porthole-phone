@@ -915,6 +915,7 @@ final class OutboundFileSender: ObservableObject {
     }
 
     private func announceSent() {
+        if let destination { ShareRecipientSuggestions.donate(to: destination) }
         BackgroundSend.shared.finish(success: true)
         guard !BackgroundSend.appInForeground,
               let first = batch.first.flatMap({ files.indices.contains($0) ? files[$0] : nil }) ?? files.first else { return }

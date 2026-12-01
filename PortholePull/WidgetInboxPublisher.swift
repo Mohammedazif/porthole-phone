@@ -38,13 +38,18 @@ final class WidgetInboxPublisher {
 
     private func persist(_ proposed: WidgetInboxSnapshot, to store: WidgetInboxStore) {
         do {
-            let changed = persisted != proposed
-            if changed {
+            let now = Date()
+            let summary = proposed.summary(at: now)
+            let displayChanged = persisted?.summary(at: now) != summary
+                || persisted?.isPaired != proposed.isPaired
+                || (persisted?.pairing == .unknown) != (proposed.pairing == .unknown)
+                || (summary == .receiving && persisted?.transfer?.expiresAt != proposed.transfer?.expiresAt)
+            if persisted != proposed {
                 try store.save(proposed)
                 persisted = proposed
             }
             // A previous app process may have saved successfully but exited before reloading.
-            guard changed || !requestedInitialReload else { return }
+            guard displayChanged || !requestedInitialReload else { return }
             requestedInitialReload = true
             DispatchQueue.main.async(execute: requestReload)
         } catch {

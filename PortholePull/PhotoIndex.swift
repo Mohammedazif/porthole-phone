@@ -24,7 +24,7 @@ struct VideoEntry {
 }
 
 final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
-    @Published var status = "Photo library not indexed"
+    @Published var status = "Photo library isn’t ready for drag and drop"
     @Published var ready = false
     @Published private(set) var accessLabel = "Not requested"
     @Published private(set) var authorizationStatus: PHAuthorizationStatus = .notDetermined
@@ -42,6 +42,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     private var libraryAccess: PHAuthorizationStatus?
     private var libraryGeneration = 0
     private var videoGeneration = 0
+    private var videoScanLibraryGeneration: Int?
     private var photosGeneration = 0
     // Match jobs can run off the companion's queue. Protect fitted data with the
     // same lock as the photo snapshot, and clear it with a permission change.
@@ -212,6 +213,24 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     }
 
     struct Match {
+        enum Failure: String {
+            case noMatch = "no-match"
+            case videosPreparing = "video-library-preparing"
+            case videosUnavailable = "video-unavailable"
+            case timedOut = "photo-match-timeout"
+            case libraryUpdated = "photo-library-updated"
+
+            var message: String {
+                switch self {
+                case .noMatch: return "Couldn’t match this item in your photo library. Send it from Photos or Files."
+                case .videosPreparing: return "Your iPhone is still preparing videos for drag and drop. Try again shortly."
+                case .videosUnavailable: return "Some video previews aren’t available for matching. Send the item from Photos or Files."
+                case .timedOut: return "Finding the original took too long. Send it from Photos or Files."
+                case .libraryUpdated: return "Your photo library changed during the search. Try dragging again."
+                }
+            }
+        }
+
         var asset: PHAsset?
         var closest = 65
         /// Best and runner-up scores, for the PC log.
@@ -221,6 +240,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         var videoUnavailable = false
         /// Two different pictures that both clear the minimum when neither wins.
         var choices: [String] = []
+        var failure: Failure = .noMatch
     }
 
     /// The whole phone screen under a drag, from PCs since phone 2.6. Photos shows one
@@ -260,9 +280,23 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let authorized = { !isCancelled() && self.isCurrent(generation) }
         let current = { DispatchTime.now() < deadline && authorized() }
         guard current() else { return Match() }
-        let result = matchCurrent(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
+        var result = matchCurrent(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
                                   deadline: deadline, current: current, progress: progress)
-        return authorized() && (DispatchTime.now() < deadline || result.videoUnavailable) ? result : Match()
+        guard authorized() else { return Match(failure: .libraryUpdated) }
+        if DispatchTime.now() >= deadline, !result.videoUnavailable {
+            result.asset = nil
+            result.choices.removeAll()
+            result.failure = .timedOut
+        } else if result.asset == nil, result.choices.isEmpty {
+            lock.lock()
+            let preparing = videoScanLibraryGeneration == generation
+            let unavailable = videoTotal > videos.count
+            lock.unlock()
+            if result.videoUnavailable { result.failure = .videosUnavailable }
+            else if preparing { result.failure = .videosPreparing }
+            else if unavailable { result.failure = .videosUnavailable }
+        }
+        return result
     }
 
     private func matchCurrent(hash: UInt64, aspect: Double, thumb: [Double]?, detail: [Double]?,
@@ -1148,6 +1182,13 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     }
 
     private func indexVideos(photoCount: Int, generation: Int, movieGeneration: Int, diskCache: Bool) {
+        lock.lock()
+        guard isCurrentLocked(generation), videoGeneration == movieGeneration else {
+            lock.unlock()
+            return
+        }
+        videoScanLibraryGeneration = generation
+        lock.unlock()
         let current = {
             self.lock.lock()
             defer { self.lock.unlock() }
@@ -1223,6 +1264,13 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 }
             }
             guard publish() else { return }
+            if !timedOut {
+                self.lock.lock()
+                if self.isCurrentLocked(generation), self.videoGeneration == movieGeneration {
+                    self.videoScanLibraryGeneration = nil
+                }
+                self.lock.unlock()
+            }
             if diskCache, sampledNew || Set(built.map(\.localIdentifier)) != Set(cache.keys) {
                 self.saveVideoCache(built, generation: generation, movieGeneration: movieGeneration)
             }

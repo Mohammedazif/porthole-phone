@@ -57,7 +57,7 @@ struct ContentView: View {
     @State private var lastSheet: PhoneSheet?
     @State private var offeredChoiceIDs: [String]?
     @State private var confirmedPhotoChoice = false
-    @State private var pendingFiles: [ReceivedFileReference] = []
+    @State private var pendingFiles: [(reference: ReceivedFileReference, action: ReceivedFileAction)] = []
     @State private var openingFile: ReceivedFileReference?
     @State private var pendingSend: SendSelection?
     @State private var confirmingReceiveCancel = false
@@ -77,9 +77,11 @@ struct ContentView: View {
     @State private var broadcastStopRequestedAt: Date?
     @State private var confirmingStopBroadcast = false
     @State private var activityFilter = 0
+    @State private var visibleReceivedRows = Set<UUID>()
     @State private var selectingHistory = false
     @State private var selectedHistory = Set<UUID>()
     @State private var confirmingClearHistory = false
+    @State private var deletingReceivedFile: ReceivedFileReference?
     @State private var copiedItemID: UUID?
     @State private var actionError: String?
     @State private var selectedTab = 0
@@ -97,8 +99,10 @@ struct ContentView: View {
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
               activeSheet == nil, lastSheet == nil, openingFile == nil, pendingFiles.isEmpty,
-              actionError == nil, !confirmingClearHistory else { return [] }
-        return Set(client.history.lazy.filter(\.isUnreadReceivedFile).map(\.id))
+              actionError == nil, !confirmingClearHistory, deletingReceivedFile == nil else { return [] }
+        return Set(client.history.lazy.filter {
+            $0.isUnreadReceivedFile && visibleReceivedRows.contains($0.id)
+        }.map(\.id))
     }
 
     private var version: String {
@@ -189,6 +193,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 client.cameForward()
+                openPendingNotice()
                 openRemoteFileAlert()
                 fileSender.refreshPending(for: client.fileSendPeer)
                 input.refresh()
@@ -269,6 +274,21 @@ struct ContentView: View {
             Text(activityFilter == 2
                  ? "Removes the items saved in Clipboard history on this iPhone."
                  : "This removes activity records. You can still find received files in their saved folders.")
+        }
+        .confirmationDialog("Delete file?", isPresented: Binding(get: { deletingReceivedFile != nil },
+                             set: { if !$0 { deletingReceivedFile = nil } }), titleVisibility: .visible) {
+            Button("Delete File", role: .destructive) {
+                guard let file = deletingReceivedFile else { return }
+                deletingReceivedFile = nil
+                client.deleteReceived(file) { error in
+                    if let error { actionError = error.localizedDescription }
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingReceivedFile = nil }
+        } message: {
+            if let file = deletingReceivedFile {
+                Text("“\(file.name)” will be deleted from Files and removed from Activity.")
+            }
         }
         .confirmationDialog("Stop screen sharing?", isPresented: $confirmingStopBroadcast, titleVisibility: .visible) {
             Button("Stop sharing", role: .destructive, action: stopBroadcast)
@@ -369,6 +389,10 @@ struct ContentView: View {
         case .received(let item):
             FilePreviewSheet(name: item.name, url: item.url, incoming: true,
                              activityID: item.referenceID, keep: item)
+        case .shareReceived(let item):
+            ActivitySheet(url: item.url, keep: item) { activeSheet = nil }
+        case .exportReceived(let item):
+            ExportPicker(url: item.url, keep: item) { activeSheet = nil }
         case .sent(let record, let original, let error):
             if let original, let player = original.player {
                 SentVideoPreview(original: original, player: player)
@@ -451,7 +475,7 @@ struct ContentView: View {
             return
         }
         if !pendingFiles.isEmpty {
-            let reference = pendingFiles.removeFirst()
+            let (reference, action) = pendingFiles.removeFirst()
             openingFile = reference
             client.openReceived(reference) { result in
                 openingFile = nil
@@ -459,8 +483,21 @@ struct ContentView: View {
                 case .success(let url):
                     client.markReceivedRead(reference.id)
                     if client.arrival?.reference?.id == reference.id { client.clearArrival() }
-                    showSheet(.received(ReceivedFile(url: url, name: reference.name,
-                                                     referenceID: reference.id, release: client.releaseReceivedPreview)))
+                    let file = ReceivedFile(url: url, name: reference.name,
+                                            referenceID: reference.id, release: client.releaseReceivedPreview)
+                    switch action {
+                    case .preview: showSheet(.received(file))
+                    case .share: showSheet(.shareReceived(file))
+                    case .export: showSheet(.exportReceived(file))
+                    case .photos:
+                        client.saveToPhotos(url) { [file] saved in
+                            withExtendedLifetime(file) {
+                                if saved { client.activityMessage = "Saved to Photos." }
+                                else { actionError = "Unable to save this file to Photos." }
+                            }
+                        }
+                        presentNextSheet()
+                    }
                 case .failure(let error): actionError = error.localizedDescription
                 }
             }
@@ -545,7 +582,12 @@ struct ContentView: View {
     }
 
     private func openPendingNotice() {
+        let destination = NoticeDelegate.takeReceiveDestination()
+        if let destination {
+            pendingWidgetDestination = WidgetOpenRequest(destination: destination, peer: nil)
+        }
         for reference in NoticeDelegate.takePendingFiles() { openReceived(reference) }
+        if destination != nil { presentNextSheet() }
     }
 
     private func openRemoteFileAlert() {
@@ -554,10 +596,11 @@ struct ContentView: View {
         }
     }
 
-    private func openReceived(_ reference: ReceivedFileReference) {
-        guard openingFile?.id != reference.id, !pendingFiles.contains(where: { $0.id == reference.id }) else { return }
+    private func openReceived(_ reference: ReceivedFileReference, action: ReceivedFileAction = .preview) {
+        guard openingFile?.id != reference.id,
+              !pendingFiles.contains(where: { $0.reference.id == reference.id }) else { return }
         if case .received(let item) = activeSheet, item.referenceID == reference.id { return }
-        pendingFiles.append(reference)
+        pendingFiles.append((reference, action))
         presentNextSheet()
     }
 
@@ -873,7 +916,7 @@ struct ContentView: View {
                     ProgressView(value: Double(receive.received), total: Double(receive.bytes)) {
                         Text("File transfer progress").accessibilityHidden(true)
                     } currentValueLabel: {
-                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(receive.received), countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: Int64(receive.bytes), countStyle: .file))")
+                        Text("\(receive.amount) · \(Int(receive.fraction * 100))%")
                     }
                     .accessibilityLabel("Receiving \(receive.name)")
                     Button("Cancel", role: .destructive) { confirmingReceiveCancel = true }
@@ -1276,6 +1319,28 @@ struct ContentView: View {
                 ActivityRow(item: item, canOpen: true, client: client)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button { openReceived(reference, action: .share) } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                Button { openReceived(reference, action: .export) } label: {
+                    Label("Save a Copy to Files", systemImage: "folder")
+                }
+                if PullClient.isPhotoOrVideo(reference.name) {
+                    Button { openReceived(reference, action: .photos) } label: {
+                        Label("Save to Photos", systemImage: "photo")
+                    }
+                }
+                if reference.identity != nil {
+                    Button(role: .destructive) { deletingReceivedFile = reference } label: {
+                        Label("Delete File", systemImage: "trash")
+                    }
+                } else {
+                    Button(role: .destructive) { client.removeActivity([item.id]) } label: {
+                        Label("Remove from History", systemImage: "trash")
+                    }
+                }
+            }
         } else if !item.isFile {
             HStack(spacing: 8) {
                 Button { showSheet(.clipboard(item)) } label: {
@@ -1315,10 +1380,14 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            ForEach(items) { item in historyRow(item) }
-                .onDelete { offsets in
-                    client.removeActivity(Set(offsets.map { items[$0].id }))
-                }
+            ForEach(items) { item in
+                historyRow(item)
+                    .onAppear { if item.isReceivedFile { visibleReceivedRows.insert(item.id) } }
+                    .onDisappear { if item.isReceivedFile { visibleReceivedRows.remove(item.id) } }
+            }
+            .onDelete { offsets in
+                client.removeActivity(Set(offsets.map { items[$0].id }))
+            }
         } header: {
             HStack {
                 Text("Recent")
@@ -1932,6 +2001,7 @@ private enum PhoneSheet: Identifiable {
     case manualPairing, feature(ConnectionFeature), sendChoice(TrustedPeer), sendPicker(TrustedPeer)
     case sendPhotoPicker(TrustedPeer), sendReview(TrustedPeer)
     case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile)
+    case shareReceived(ReceivedFile), exportReceived(ReceivedFile)
     case sent(ActivityRecord, SentOriginal?, String?), saveFolder
     case clipboard(ActivityRecord)
 
@@ -1946,11 +2016,17 @@ private enum PhoneSheet: Identifiable {
         case .qrScanner: "qr-scanner"
         case .photoChoice: "photo-choice"
         case .received(let file): "received-\(file.id)"
+        case .shareReceived(let file): "share-received-\(file.id)"
+        case .exportReceived(let file): "export-received-\(file.id)"
         case .sent(let record, _, _): "sent-\(record.id)"
         case .saveFolder: "save-folder"
         case .clipboard(let item): "clipboard-\(item.id)"
         }
     }
+}
+
+private enum ReceivedFileAction {
+    case preview, share, export, photos
 }
 
 private final class ReceivedFile: Identifiable {
@@ -1983,6 +2059,8 @@ private struct FilePreviewSheet: View {
     @State private var preview: UIImage?
     @State private var action: FileAction?
     @State private var archivePreviewURL: URL?
+    @State private var zipContents: ZIPContents?
+    @State private var checkingZIP = true
 
     private enum FileAction: Identifiable {
         case share, export
@@ -1993,16 +2071,28 @@ private struct FilePreviewSheet: View {
     private var isZIP: Bool { fileExtension == "zip" }
     private var isArchive: Bool { ["zip", "7z", "rar", "tar", "gz", "bz2", "xz"].contains(fileExtension) }
 
-    private var fileType: String {
-        if isZIP { return "ZIP archive" }
-        guard !fileExtension.isEmpty else { return "File" }
-        return UTType(filenameExtension: fileExtension)?.localizedDescription ?? "\(fileExtension.uppercased()) file"
+    private static let unpreviewableExtensions: Set<String> = ["exe", "msi", "dll", "apk", "ipa"]
+
+    private func fileType(for fileExtension: String) -> String {
+        switch fileExtension {
+        case "zip": return "ZIP archive"
+        case "exe": return "Windows executable"
+        case "msi": return "Windows installer"
+        case "dll": return "Windows library"
+        case "": return "File"
+        default: return UTType(filenameExtension: fileExtension)?.localizedDescription ?? "\(fileExtension.uppercased()) file"
+        }
     }
 
     private var previewURL: URL? {
-        guard let url, !isArchive, !["exe", "msi", "dll", "apk", "ipa"].contains(fileExtension),
+        guard let url, !isArchive, !Self.unpreviewableExtensions.contains(fileExtension),
               QLPreviewController.canPreview(url as NSURL) else { return nil }
         return url
+    }
+
+    private var zipEntriesForDetails: [ZIPContents.Entry]? {
+        guard let zipContents, zipContents.containsOnlyFiles(withExtensions: Self.unpreviewableExtensions) else { return nil }
+        return zipContents.entries.filter { !$0.isFolder }
     }
 
     /// The folder in Files, when the file is in Porthole's own folder.
@@ -2033,7 +2123,8 @@ private struct FilePreviewSheet: View {
     private var detents: Set<PresentationDetent> { previewURL != nil ? [.large] : [.medium, .large] }
 
     private var details: some View {
-        NavigationStack {
+        let zipEntries = zipEntriesForDetails
+        return NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     Group {
@@ -2054,7 +2145,7 @@ private struct FilePreviewSheet: View {
                         Text(name)
                             .font(.headline)
                             .textSelection(.enabled)
-                        Text(fileType)
+                        Text(fileType(for: fileExtension))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -2065,13 +2156,17 @@ private struct FilePreviewSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
+                    if let zipEntries {
+                        zipEntryDetails(zipEntries)
+                    }
                     if let url {
-                        if isZIP {
+                        if isZIP, zipEntries == nil {
                             GlassCapsuleButton(title: "Preview", systemImage: "eye", prominent: true) {
                                 archivePreviewURL = url
                             }
+                            .disabled(checkingZIP)
                         }
-                        GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: !isZIP) {
+                        GlassCapsuleButton(title: "Open In…", systemImage: "arrow.up.forward.app", prominent: !isZIP || zipEntries != nil) {
                             action = .share
                         }
                     }
@@ -2100,32 +2195,91 @@ private struct FilePreviewSheet: View {
             }
         }
         .task(id: activityID) {
-            guard !isZIP else { return }
+            if isZIP, let url {
+                let contents = await Task.detached { [keep] in
+                    withExtendedLifetime(keep) { try? ZIPContents.read(url) }
+                }.value
+                guard !Task.isCancelled else { return }
+                zipContents = contents
+                checkingZIP = false
+                return
+            }
             var thumbnail = await ActivityThumbs.image(for: activityID)
             if thumbnail == nil, let url { thumbnail = await ActivityThumbs.thumbnail(of: url) }
             if !Task.isCancelled { preview = thumbnail }
         }
+    }
+
+    private func zipEntryDetails(_ entries: [ZIPContents.Entry]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Contents").font(.subheadline.weight(.semibold))
+            if entries.isEmpty {
+                Text("Empty archive").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(entry.path).font(.subheadline).textSelection(.enabled)
+                            Text(entryDescription(entry)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func entryDescription(_ entry: ZIPContents.Entry) -> String {
+        let type = fileType(for: entry.fileExtension)
+        guard let bytes = entry.bytes, let byteCount = Int64(exactly: bytes) else { return type }
+        return "\(type) · \(ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))"
     }
 }
 
 private struct ExportPicker: UIViewControllerRepresentable {
     let url: URL
     let keep: AnyObject?
+    var onDismiss: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator(keep: keep, onDismiss: onDismiss) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
     }
 
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) { }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let keep: AnyObject?
+        private let onDismiss: (() -> Void)?
+
+        init(keep: AnyObject?, onDismiss: (() -> Void)?) {
+            self.keep = keep
+            self.onDismiss = onDismiss
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onDismiss?()
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onDismiss?()
+        }
+    }
 }
 
 private struct ActivitySheet: UIViewControllerRepresentable {
     let url: URL
     let keep: AnyObject?
+    var onDismiss: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { [keep] _, _, _, _ in withExtendedLifetime(keep) { } }
+        controller.completionWithItemsHandler = { [keep, onDismiss] _, _, _, _ in
+            withExtendedLifetime(keep) { onDismiss?() }
+        }
         return controller
     }
 

@@ -77,6 +77,21 @@ while reloads == 0 && Date() < waitUntil {
     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
 }
 require(reloads == 1, "A new app process must request a reload even if the restored snapshot is identical")
+publisher.update {
+    $0.unreadCount = 1
+    $0.transfer = .init(phase: .receiving, reportedAt: now)
+}
+publisher.update { $0.transfer = .init(phase: .saving, reportedAt: now) }
+publisher.update {
+    $0.unreadCount = 2
+    $0.transfer = nil
+}
+let receiptDeadline = Date().addingTimeInterval(2)
+while (reloads < 3 || store.load()?.unreadCount != 2) && Date() < receiptDeadline {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+}
+RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+require(reloads == 3 && store.load()?.unreadCount == 2, "New counts must request a reload and hidden transfer changes should skip it")
 var legacy = keys ?? [:]
 legacy["hideLockScreenDetails"] = true
 let decoded = try JSONDecoder().decode(WidgetInboxSnapshot.self, from: JSONSerialization.data(withJSONObject: legacy))

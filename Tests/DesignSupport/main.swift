@@ -94,6 +94,12 @@ func testStorageReferences() throws {
     try Data("replacement document".utf8).write(to: opened)
     do { _ = try storage.prepareForReading(saved.reference); fatalError("history opened a replacement at the old location") }
     catch { }
+    do { try storage.deleteReceivedFile(saved.reference); fatalError("deleted a replacement file at the old location") }
+    catch { }
+    require(try String(contentsOf: opened, encoding: .utf8) == "replacement document", "the replacement file must survive")
+    let fallbackURL = try storage.prepareForReading(fallback.reference)
+    try storage.deleteReceivedFile(fallback.reference)
+    require(!FileManager.default.fileExists(atPath: fallbackURL.path), "delete must remove the verified received file")
     let failed = try write("journal-failure.tmp", "retry data")
     do {
         _ = try storage.save(failed, named: "not-recorded.pdf", record: { _ in throw CocoaError(.fileWriteUnknown) })
@@ -263,6 +269,21 @@ func testDefaultFolderUpgrade() throws {
     require(try storage.prepareForReading(legacy) == oldFile, "Old history must still open the same nested file")
 }
 
+func testZIPContents() throws {
+    let url = root.appendingPathComponent("preview.zip")
+    let installerArchive = "UEsDBBQAAAAAAHh5gV3DdgvxBgAAAAYAAAAPAAAAc2V0dXAvU2V0dXAuRVhFc2FtcGxlUEsBAhQDFAAAAAAAeHmBXcN2C/EGAAAABgAAAA8AAAAAAAAAAAAAAIABAAAAAHNldHVwL1NldHVwLkVYRVBLBQYAAAAAAQABAD0AAAAzAAAAAAA="
+    try Data(base64Encoded: installerArchive)!.write(to: url)
+    let installer = try ZIPContents.read(url)
+    require(installer?.entries.map(\.path) == ["setup/Setup.EXE"], "ZIP details preserve the entry's path")
+    require(installer?.entries.first?.bytes == 6, "ZIP details use the uncompressed size")
+    require(installer?.containsOnlyFiles(withExtensions: ["exe"]) == true, "An installer-only ZIP should show file details")
+
+    let mixedArchive = "UEsDBBQAAAAAAHh5gV3DdgvxBgAAAAYAAAAPAAAAc2V0dXAvU2V0dXAuRVhFc2FtcGxlUEsDBBQAAAAAAHh5gV3DdgvxBgAAAAYAAAAKAAAAUmVhZG1lLnR4dHNhbXBsZVBLAQIUAxQAAAAAAHh5gV3DdgvxBgAAAAYAAAAPAAAAAAAAAAAAAACAAQAAAABzZXR1cC9TZXR1cC5FWEVQSwECFAMUAAAAAAB4eYFdw3YL8QYAAAAGAAAACgAAAAAAAAAAAAAAgAEzAAAAUmVhZG1lLnR4dFBLBQYAAAAAAgACAHUAAABhAAAAAAA="
+    try Data(base64Encoded: mixedArchive)!.write(to: url)
+    let mixed = try ZIPContents.read(url)
+    require(mixed?.containsOnlyFiles(withExtensions: ["exe"]) == false, "ZIPs with a previewable entry should use Quick Look")
+}
+
 try testCollisionAndFailures()
 try testStorageReferences()
 try testDefaultFolderUpgrade()
@@ -270,4 +291,5 @@ try testLegacyAndClipboardHistory()
 testProtocolNames()
 try testTransferStaging()
 try testShareReceipts()
+try testZIPContents()
 print("Design support tests passed: history retention, file identity and rollback, bounded staging, protocol names and Share receipts.")

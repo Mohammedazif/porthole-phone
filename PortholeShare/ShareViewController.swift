@@ -1,4 +1,5 @@
 import CryptoKit
+import Intents
 import Network
 import QuickLookThumbnailing
 import UIKit
@@ -419,17 +420,29 @@ final class ShareViewController: UIViewController {
             configureButton("Done", enabled: true)
             return
         }
-        review(for: first)
+        if let intent = extensionContext?.intent as? INSendMessageIntent {
+            guard let pc = destinations.first(where: {
+                ShareRecipientSuggestions.identifier(for: $0.peer) == intent.conversationIdentifier
+            }) else {
+                destinationLabel.text = "Choose a PC"
+                status.text = "Choose a saved PC to continue."
+                configureButton("Send", enabled: false)
+                updateDestinationMenu()
+                return
+            }
+            review(for: pc)
+        } else {
+            review(for: first)
+        }
     }
 
     private func destinationName(_ pc: SavedPC) -> String {
-        let same = destinations.filter { $0.name.localizedCaseInsensitiveCompare(pc.name) == .orderedSame }
-        return same.count > 1 ? "\(pc.name) (\(pc.host))" : pc.name
+        SavedPCRegistry(pcs: destinations).displayName(of: pc)
     }
 
-    /// The menu of saved PCs, shown when there is more than one.
+    /// Show the chooser for a stale suggestion even when only one PC is saved.
     private func updateDestinationMenu() {
-        destinationButton.isHidden = destinations.count < 2
+        destinationButton.isHidden = destinations.count < 2 && chosen != nil
         destinationButton.isEnabled = !sendAttempted && !sendingNow && !finished && !handingOff
         destinationButton.menu = UIMenu(title: "Send to", children: destinations.map { pc in
             UIAction(title: destinationName(pc), subtitle: pc.host,
@@ -1508,6 +1521,7 @@ private final class ShareTransfer {
     }
 
     private func sent(sessionClosed: Bool) {
+        ShareRecipientSuggestions.donate(to: peer)
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.send.resume"])
         let destination = peer.name
         let count = files.count

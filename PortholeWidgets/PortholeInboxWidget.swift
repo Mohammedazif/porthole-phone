@@ -25,7 +25,7 @@ struct PortholeInboxProvider: TimelineProvider {
             return
         }
         var entries = [PortholeInboxEntry(date: now, snapshot: snapshot)]
-        if let expiration = snapshot.transfer?.expiresAt, expiration > now {
+        if snapshot.summary(at: now) == .receiving, let expiration = snapshot.transfer?.expiresAt, expiration > now {
             entries.append(PortholeInboxEntry(date: expiration, snapshot: snapshot))
         }
         // Periodic reconciliation also recovers when the app exits before requesting a reload.

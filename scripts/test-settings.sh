@@ -27,6 +27,7 @@ swiftc -swift-version 5 \
     "$task_root/PortholePull/TransferFileName.swift" \
     "$task_root/PortholePull/TransferStaging.swift" \
     "$task_root/PortholePull/ShareReceiptJournal.swift" \
+    "$task_root/PortholePull/ZIPContents.swift" \
     "$task_root/Tests/DesignSupport/main.swift" \
     -o "$test_dir/design-support-tests"
 "$test_dir/design-support-tests"

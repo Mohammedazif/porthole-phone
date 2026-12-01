@@ -15,27 +15,70 @@ extension Notification.Name {
 
 enum PhoneNotice {
     static let enabledKey = "porthole.fileNotificationsEnabled"
-    private static let body = "A received file is ready."
+    static let receivedID = "porthole.receive.ready"
+    static let progressID = "porthole.receive.show"
+    // Main queue, like the published Activity history.
+    private static var inboxRevision = 0
+    private static var unread: [ReceivedFileReference] = []
+    private static var announceReceived = false
 
     static var enabled: Bool {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 
-    static func fileArrived(_ file: ReceivedFileReference) {
-        guard enabled else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Porthole"
-        content.body = body
-        content.sound = .default
-        content.userInfo = ["file": file.name]
-        if let reference = try? JSONEncoder().encode(file) { content.userInfo["reference"] = reference }
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+    static func syncReceived(_ files: [ReceivedFileReference], newReceipt: Bool) {
+        guard enabled, inboxRevision == 0 || unread != files || newReceipt else { return }
+        unread = files
+        announceReceived = !files.isEmpty && (announceReceived || newReceipt)
+        inboxRevision += 1
+        let revision = inboxRevision
         let center = UNUserNotificationCenter.current()
-        center.add(request) { error in
-            guard error == nil, !enabled else { return }
-            center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
-            center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
+        if files.isEmpty { remove([receivedID]) }
+        center.getDeliveredNotifications { notifications in
+            DispatchQueue.main.async {
+                guard enabled, revision == inboxRevision else { return }
+                let requests = notifications.map(\.request)
+                let previous = requests.first { $0.identifier == receivedID }
+                let announce = announceReceived
+                announceReceived = false
+                let unreadIDs = Set(files.map(\.id))
+                let unreadNames = Set(files.map(\.name))
+                let legacy = requests.filter { $0.content.userInfo["file"] is String }
+                let obsolete = legacy.filter { request in
+                    if announce || previous != nil { return true }
+                    if let file = reference(in: request.content.userInfo) { return !unreadIDs.contains(file.id) }
+                    return !unreadNames.contains(request.content.userInfo["file"] as? String ?? "")
+                }
+                if !obsolete.isEmpty { remove(obsolete.map(\.identifier)) }
+                guard !files.isEmpty, announce || previous != nil else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "Porthole"
+                content.body = files.count == 1 ? "A received file is ready." : "\(files.count) received files are ready."
+                content.threadIdentifier = "porthole.receive"
+                if files.count == 1, let file = files.first, let encoded = try? JSONEncoder().encode(file) {
+                    content.userInfo["reference"] = encoded
+                }
+                if let previous, previous.content.body == content.body,
+                   reference(in: previous.content.userInfo) == reference(in: content.userInfo) { return }
+                if announce && previous == nil && legacy.isEmpty { content.sound = .default }
+                else { content.interruptionLevel = .passive }
+                center.add(UNNotificationRequest(identifier: receivedID, content: content, trigger: nil)) { _ in
+                    DispatchQueue.main.async {
+                        if !enabled || unread.isEmpty { remove([receivedID]) }
+                    }
+                }
+            }
         }
+    }
+
+    static func reference(in payload: [AnyHashable: Any]) -> ReceivedFileReference? {
+        (payload["reference"] as? Data).flatMap { try? JSONDecoder().decode(ReceivedFileReference.self, from: $0) }
+    }
+
+    static func remove(_ identifiers: [String]) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
 
     /// A photo or video dragged to the PC from the shared screen. Quiet (no
@@ -53,9 +96,14 @@ enum PhoneNotice {
     }
 
     static func removePreviousFileAlerts() {
+        guard !enabled else { return }
+        inboxRevision += 1
+        unread = []
+        announceReceived = false
+        remove([receivedID, progressID])
         let center = UNUserNotificationCenter.current()
         func shouldRemove(_ request: UNNotificationRequest) -> Bool {
-            request.content.userInfo["file"] is String && (!enabled || request.content.body != body)
+            request.content.userInfo["file"] is String || request.identifier.hasPrefix("porthole.drag.")
         }
         center.getPendingNotificationRequests { requests in
             center.removePendingNotificationRequests(withIdentifiers: requests.filter(shouldRemove).map(\.identifier))
@@ -70,6 +118,7 @@ enum PhoneNotice {
 final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NoticeDelegate()
     private static var pendingFiles: [ReceivedFileReference] = []
+    private static var pendingReceiveDestination: WidgetDestination?
     private static var pendingSendAction: (action: SendNotice.Action, batchID: UUID?)?
 
     static func takeSendAction(canResume: Bool) -> (action: SendNotice.Action, batchID: UUID?)? {
@@ -81,6 +130,11 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
     static func takePendingFiles() -> [ReceivedFileReference] {
         defer { pendingFiles.removeAll() }
         return pendingFiles
+    }
+
+    static func takeReceiveDestination() -> WidgetDestination? {
+        defer { pendingReceiveDestination = nil }
+        return pendingReceiveDestination
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -116,12 +170,17 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
             }
             return
         }
-        let reference = (payload["reference"] as? Data)
-            .flatMap { try? JSONDecoder().decode(ReceivedFileReference.self, from: $0) }
+        let reference = PhoneNotice.reference(in: payload)
             ?? (payload["file"] as? String).flatMap { ReceivedFileWriter.validName($0) ? ReceivedFileReference(name: $0) : nil }
         DispatchQueue.main.async {
             if let reference {
                 Self.pendingFiles.append(reference)
+            } else if request.identifier == PhoneNotice.receivedID {
+                Self.pendingReceiveDestination = .received
+            } else if request.identifier == PhoneNotice.progressID {
+                Self.pendingReceiveDestination = .transfer
+            }
+            if reference != nil || Self.pendingReceiveDestination != nil {
                 NotificationCenter.default.post(name: .portholeOpenReceived, object: nil)
             }
             completionHandler()
@@ -202,6 +261,13 @@ final class PullClient: ObservableObject {
         var from = "PC"
         var failure: String?
 
+        var fraction: Double { bytes > 0 ? min(1, Double(received) / Double(bytes)) : 0 }
+        var amount: String {
+            let got = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
+            let total = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+            return "\(got) of \(total)"
+        }
+
         var message: String {
             switch phase {
             case .receiving: return "Receiving from \(from)"
@@ -212,6 +278,8 @@ final class PullClient: ObservableObject {
         }
     }
     @Published private(set) var receiveProgress: ReceiveProgress?
+    private var readyToPresentReceive: (id: String, since: ContinuousClock.Instant)?
+    private var lastReceiveNotice: (time: Date, percent: Int, phase: ReceiveProgress.Phase)?
     @Published private(set) var choiceIDs: [String] = []
     /// Files and copies that moved between this iPhone and the PC, newest first.
     typealias ActivityItem = ActivityRecord
@@ -356,8 +424,8 @@ final class PullClient: ObservableObject {
         // a file that began arriving in the background gets it now.
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in
-            guard let self, let receive = self.receiveProgress, receive.phase == .receiving else { return }
-            self.showReceiveProgress(name: receive.name)
+            guard let self, let receive = self.receiveProgress else { return }
+            self.showReceiveProgress(receive)
         }
         loadSavedPCs()
     }
@@ -462,6 +530,7 @@ final class PullClient: ObservableObject {
         }
         let active = [requestedPeer, savedPeer()].compactMap { $0 }.contains { $0.samePairing(as: identity) }
         changeSavedPCs { _ = $0.forget(id) }
+        ShareRecipientSuggestions.forget(identity)
         if active {
             forgetActivePC()
         } else {
@@ -473,24 +542,43 @@ final class PullClient: ObservableObject {
 
     /// Lock Screen and Dynamic Island progress, with iOS's stop button,
     /// for a file arriving from the PC. Main thread.
-    private func showReceiveProgress(name: String) {
-        guard !BackgroundSend.receiving.isRunning else { return }
-        let pc = computerName
-        if UIApplication.shared.applicationState == .active {
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.receive.show"])
-            BackgroundSend.receiving.begin(title: "Receiving from \(pc)", name: name) { [weak self] byPerson in
-                // The stop button cancels. If iOS gives up, Porthole keeps
-                // receiving in the background while paired.
-                if byPerson { self?.cancelReceive() }
-            }
-        } else if PhoneNotice.enabled {
-            let content = UNMutableNotificationContent()
-            content.title = "Receiving from \(pc)"
-            content.body = "\(name). Tap to see the progress."
-            content.threadIdentifier = "porthole.receive"
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.receive.show",
-                                                                        content: content, trigger: nil))
+    private func showReceiveProgress(_ receive: ReceiveProgress) {
+        guard readyToPresentReceive?.id == receive.transferID, receive.phase.inProgress,
+              UIApplication.shared.applicationState == .active, !BackgroundSend.receiving.isRunning else { return }
+        clearReceiveNotice()
+        BackgroundSend.receiving.begin(title: "Receiving from \(receive.from)", name: receive.name,
+                                       fraction: receive.fraction, amount: receive.phase == .saving ? "Saving" : receive.amount) { [weak self] byPerson in
+            if byPerson { self?.cancelReceive() }
         }
+    }
+
+    private func updateReceiveNotice(_ receive: ReceiveProgress) {
+        guard PhoneNotice.enabled, let ready = readyToPresentReceive, ready.id == receive.transferID,
+              ready.since.duration(to: ContinuousClock.now) >= .seconds(2), receive.phase.inProgress,
+              UIApplication.shared.applicationState != .active, !BackgroundSend.receiving.isRunning else { return }
+        let now = Date()
+        let percent = Int(receive.fraction * 100)
+        if let last = lastReceiveNotice, last.phase == receive.phase {
+            guard now.timeIntervalSince(last.time) >= 5, percent - last.percent >= 5 else { return }
+        }
+        let content = UNMutableNotificationContent()
+        content.title = receive.message
+        let status = receive.phase == .saving ? receive.amount : "\(receive.amount) · \(percent)%"
+        content.body = "\(receive.name)\n\(status)"
+        content.threadIdentifier = "porthole.receive"
+        if lastReceiveNotice != nil { content.interruptionLevel = .passive }
+        lastReceiveNotice = (now, percent, receive.phase)
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: PhoneNotice.progressID, content: content, trigger: nil)) { [weak self] _ in
+            DispatchQueue.main.async {
+                if !PhoneNotice.enabled || self?.lastReceiveNotice == nil { PhoneNotice.remove([PhoneNotice.progressID]) }
+            }
+        }
+    }
+
+    private func clearReceiveNotice() {
+        guard lastReceiveNotice != nil else { return }
+        lastReceiveNotice = nil
+        PhoneNotice.remove([PhoneNotice.progressID])
     }
 
     /// Stops the file arriving from the PC. Cancelled means gone: what
@@ -504,7 +592,6 @@ final class PullClient: ObservableObject {
             BackgroundSend.receiving.finish(success: false)
             DispatchQueue.main.async {
                 if self.receiveProgress?.transferID == transfer.id { self.setReceiveProgress(nil) }
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.receive.show"])
             }
         }
     }
@@ -771,6 +858,10 @@ final class PullClient: ObservableObject {
     }
 
     private func setReceiveProgress(_ progress: ReceiveProgress?) {
+        if progress?.phase.inProgress != true {
+            readyToPresentReceive = nil
+            clearReceiveNotice()
+        }
         if let phase = progress?.phase {
             let now = Date()
             if widgetInbox.snapshot.transfer?.shouldRefresh(for: phase, at: now) ?? true {
@@ -780,6 +871,7 @@ final class PullClient: ObservableObject {
             widgetInbox.update { $0.transfer = nil }
         }
         receiveProgress = progress
+        if let progress { updateReceiveNotice(progress) }
     }
 
     private func publishWidgetPairing() {
@@ -871,18 +963,19 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func publishHistory() {
+    private func publishHistory(notifyReceived: Bool = false) {
         let records = historyRecords
         let received = records.filter(\.isReceivedFile)
-        let unread = received.filter(\.isUnreadReceivedFile).count
+        let unread = received.filter(\.isUnreadReceivedFile)
         DispatchQueue.main.async {
             self.history = self.clipboardHistoryEnabled ? records : records.filter(\.isFile)
-            self.unreadReceived = unread
+            self.unreadReceived = unread.count
             if !received.isEmpty { self.rememberReceivedFiles() }
             self.widgetInbox.update {
-                $0.unreadCount = unread
+                $0.unreadCount = unread.count
                 $0.hasReceivedFiles = self.hasReceivedFiles
             }
+            PhoneNotice.syncReceived(unread.compactMap(\.fileReference), newReceipt: notifyReceived)
         }
     }
 
@@ -1060,6 +1153,21 @@ final class PullClient: ObservableObject {
         }
     }
 
+    func deleteReceived(_ reference: ReceivedFileReference, completion: @escaping (Error?) -> Void) {
+        fileQueue.async {
+            do {
+                try self.fileStorage.deleteReceivedFile(reference)
+                self.removeActivity([reference.id])
+                DispatchQueue.main.async {
+                    if self.arrival?.reference?.id == reference.id { self.clearArrival() }
+                    completion(nil)
+                }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
     func releaseReceivedPreview(_ url: URL) { fileQueue.async { self.fileStorage.releasePreview(url) } }
 
     func localReceivedThumbnail(_ reference: ReceivedFileReference) async -> UIImage? {
@@ -1164,6 +1272,7 @@ final class PullClient: ObservableObject {
                 refreshNotificationPermission()
             }
         } else {
+            lastReceiveNotice = nil
             PhoneNotice.removePreviousFileAlerts()
             publishRemotePushAddress()
         }
@@ -1267,6 +1376,7 @@ final class PullClient: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "porthole.code")
         if !didReclaimStaging {
             didReclaimStaging = true
+            PhoneNotice.remove([PhoneNotice.progressID])
             PhoneNotice.removePreviousFileAlerts()
             fileQueue.async {
                 self.reclaimTemporaryFiles()
@@ -2221,7 +2331,7 @@ final class PullClient: ObservableObject {
                 return
             case .preparing:
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-library-preparing",
-                                            message: "Preparing your photo library. Check Photo access, then try again.")
+                                            message: "Preparing your photo library for drag and drop. Try again shortly.")
             case .accessRequired:
                 if index.authorizationStatus == .notDetermined, self.foreground,
                    UIApplication.shared.applicationState == .active {
@@ -2258,7 +2368,7 @@ final class PullClient: ObservableObject {
                 self.matching = false
                 self.matchCancellation = nil
                 DiagnosticLog.note("drag: " + (found.asset != nil ? "one sure match" : !found.choices.isEmpty
-                    ? "\(found.choices.count) look alike" : "no match") + " (closest \(found.closest), \(found.note)" +
+                    ? "\(found.choices.count) look alike" : found.failure.rawValue) + " (closest \(found.closest), \(found.note)" +
                     (found.video.isEmpty ? "" : ", video \(found.video)") + (found.videoUnavailable ? ", some videos unreadable" : "") + ")")
                 if found.asset == nil, !found.choices.isEmpty {
                     self.askToSendOriginal(found.choices, to: peer)
@@ -2268,12 +2378,10 @@ final class PullClient: ObservableObject {
                     // An edited item still asks first (export checks that).
                     self.export(asset)
                 } else {
-                    self.send(found.videoUnavailable ? "MISS video-unavailable\n" : "MISS \(found.closest)\n")
+                    self.send("MISS \(found.failure.rawValue)\n")
                     DispatchQueue.main.async {
                         guard self.fileSendPeer?.id == peer.id else { return }
-                        self.status = found.videoUnavailable
-                            ? "Some videos couldn’t be compared. Send it with Send files › Photo Library instead."
-                            : "Unable to identify this item. Send it with Send files › Photo Library instead."
+                        self.status = found.failure.message
                     }
                 }
             }
@@ -2503,14 +2611,12 @@ final class PullClient: ObservableObject {
 
     private func reportReceive(_ transfer: IncomingTransfer, received: Int, phase: ReceiveProgress.Phase,
                                failure: String? = nil) {
-        if phase == .receiving || phase == .saving, transfer.bytes > 0 {
-            let got = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
-            let all = ByteCountFormatter.string(fromByteCount: Int64(transfer.bytes), countStyle: .file)
-            BackgroundSend.receiving.update(fraction: Double(received) / Double(transfer.bytes), name: transfer.name,
-                                            amount: phase == .saving ? "Saving" : "\(got) of \(all)")
-        }
         let progress = ReceiveProgress(transferID: transfer.id, name: transfer.name, bytes: transfer.bytes,
                                        received: received, phase: phase, failure: failure)
+        if phase.inProgress, transfer.bytes > 0 {
+            BackgroundSend.receiving.update(fraction: progress.fraction, name: transfer.name,
+                                            amount: phase == .saving ? "Saving" : progress.amount)
+        }
         DispatchQueue.main.async {
             var named = progress
             named.from = self.computerName
@@ -2587,8 +2693,15 @@ final class PullClient: ObservableObject {
                     self.pushChunkLeft = chunked ? 0 : self.pushLeft
                     self.reportReceive(transfer, received: staged.offset, phase: .receiving)
                     self.send("OFFSET \(transfer.id) \(staged.offset)\n")
-                    DispatchQueue.main.async { self.showReceiveProgress(name: transfer.name) }
                     DispatchQueue.main.async {
+                        if let receive = self.receiveProgress, receive.transferID == transfer.id {
+                            self.readyToPresentReceive = (transfer.id, ContinuousClock.now)
+                            self.showReceiveProgress(receive)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                                guard let self, let current = self.receiveProgress, current.transferID == transfer.id else { return }
+                                self.updateReceiveNotice(current)
+                            }
+                        }
                         if self.fileSendPeer?.id == peer.id { self.status = "Receiving \(transfer.name)" }
                     }
                     if self.pushLeft == 0 { self.finishPush() }
@@ -2757,6 +2870,7 @@ final class PullClient: ObservableObject {
     /// `discard` deletes what arrived (a cancel); otherwise it's kept for
     /// the PC to continue (a failure).
     private func abortPush(discard: Bool = false, pausing: Bool = false) {
+        let transferID = pushTransfer?.id
         if discard { pushCancellation?.cancel() }
         try? pushStage?.handle.close()
         if discard, let stage = pushStage { discardIncomingStage(stage) }
@@ -2771,7 +2885,10 @@ final class PullClient: ObservableObject {
         if !pausing {
             BackgroundSend.receiving.finish(success: false)
             DispatchQueue.main.async {
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.receive.show"])
+                if let transferID, self.readyToPresentReceive?.id == transferID {
+                    self.readyToPresentReceive = nil
+                    self.clearReceiveNotice()
+                }
             }
         }
         if let operation = incomingOperation {
@@ -2857,8 +2974,9 @@ final class PullClient: ObservableObject {
                 let record = ActivityItem(id: file.id, date: receipt.date, title: file.name,
                                           detail: "Received from \(receipt.device)", isFile: true, incoming: true,
                                           path: file.name, receivedFile: file, bytes: file.bytes, isUnread: true)
+                let alreadyImported = historyRecords.contains { $0.id == file.id }
                 historyRecords = try historyStore.importReceived(record, into: historyRecords)
-                publishHistory()
+                publishHistory(notifyReceived: !alreadyImported && historyRecords.contains { $0.id == file.id })
                 try incomingStore.markImported(path)
                 historyStore.completeIncomingImport(file.id)
             } catch {
@@ -2877,7 +2995,6 @@ final class PullClient: ObservableObject {
             self.rememberReceivedFiles()
             self.status = saved.warning ?? "\(reference.name) received"
             if let warning = saved.warning { self.storageMessage = warning }
-            PhoneNotice.fileArrived(reference)
             let arrivalID = self.arrival?.id
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 if self.arrival?.id == arrivalID { self.arrival = nil }

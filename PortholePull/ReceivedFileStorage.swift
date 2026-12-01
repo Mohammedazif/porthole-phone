@@ -498,13 +498,52 @@ final class ReceivedFileStorage {
             throw ReceivedStorageError.folderUnavailable
             #endif
         }
+        let url = try localFileURL(for: file)
+        try verify(file, at: url)
+        return url
+    }
+
+    private func localFileURL(for file: ReceivedFileReference) throws -> URL {
         let folder = localFolder(usesDocumentsRoot: file.usesDocumentsRoot)
-        let url = folder.appendingPathComponent(file.name)
         guard (try? FileManager.default.attributesOfItem(atPath: folder.path)[.type]) as? FileAttributeType == .typeDirectory else {
             throw ReceivedStorageError.fileUnavailable
         }
-        try verify(file, at: url)
-        return url
+        return folder.appendingPathComponent(file.name)
+    }
+
+    func deleteReceivedFile(_ file: ReceivedFileReference) throws {
+        guard ReceivedFileWriter.validName(file.name), file.identity != nil else {
+            throw ReceivedStorageError.fileUnavailable
+        }
+        func delete(at url: URL) throws {
+            #if os(iOS) || os(macOS)
+            var coordinatorError: NSError?
+            var result: Result<Void, Error>?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordinatorError) { coordinated in
+                result = Result {
+                    try verify(file, at: coordinated)
+                    try FileManager.default.removeItem(at: coordinated)
+                }
+            }
+            if let coordinatorError { throw coordinatorError }
+            guard let result else { throw ReceivedStorageError.fileUnavailable }
+            try result.get()
+            #else
+            try verify(file, at: url)
+            try FileManager.default.removeItem(at: url)
+            #endif
+        }
+        if let bookmark = file.folderBookmark {
+            #if os(iOS) || os(macOS)
+            try withFolder(bookmark) { folder, _ in
+                try delete(at: folder.appendingPathComponent(file.name))
+            }
+            #else
+            throw ReceivedStorageError.folderUnavailable
+            #endif
+        } else {
+            try delete(at: localFileURL(for: file))
+        }
     }
 
     func reclaimOldPreviews() {

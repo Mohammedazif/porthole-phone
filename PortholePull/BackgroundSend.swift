@@ -44,15 +44,16 @@ final class BackgroundSend {
     /// From the foreground, as the person taps Send (or as a file starts
     /// arriving). `onExpire(true)` runs when the person taps Stop; false when
     /// iOS gave up on a transfer that had stalled.
-    func begin(title: String, name: String, onExpire: @escaping (Bool) -> Void) {
+    func begin(title: String, name: String, fraction: Double = 0, amount: String = "",
+               onExpire: @escaping (Bool) -> Void) {
         DispatchQueue.main.async {
             self.end(success: false)
             self.active = true
             self.onExpire = onExpire
             self.title = title
             self.name = name
-            self.amount = ""
-            self.fraction = 0
+            self.amount = amount
+            self.fraction = fraction
             self.movedAt = Date()
             if self.startSystemCard() { return }
             self.startLiveActivity()
@@ -99,7 +100,7 @@ final class BackgroundSend {
             DiagnosticLog.note("progress: Live Activities are turned off for Porthole in Settings")
             return
         }
-        let state = TransferActivityAttributes.ContentState(fraction: 0, name: name, amount: "")
+        let state = TransferActivityAttributes.ContentState(fraction: fraction, name: name, amount: amount)
         do {
             activity = try Activity.request(attributes: TransferActivityAttributes(title: title, incoming: incoming),
                                             content: ActivityContent(state: state, staleDate: nil), pushType: nil)
