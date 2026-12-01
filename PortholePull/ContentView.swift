@@ -81,7 +81,7 @@ struct ContentView: View {
     @State private var selectingHistory = false
     @State private var selectedHistory = Set<UUID>()
     @State private var confirmingClearHistory = false
-    @State private var deletingReceivedFile: ReceivedFileReference?
+    @State private var removingReceivedItem: ActivityRecord?
     @State private var copiedItemID: UUID?
     @State private var actionError: String?
     @State private var selectedTab = 0
@@ -99,7 +99,7 @@ struct ContentView: View {
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
               activeSheet == nil, lastSheet == nil, openingFile == nil, pendingFiles.isEmpty,
-              actionError == nil, !confirmingClearHistory, deletingReceivedFile == nil else { return [] }
+              actionError == nil, !confirmingClearHistory, removingReceivedItem == nil else { return [] }
         return Set(client.history.lazy.filter {
             $0.isUnreadReceivedFile && visibleReceivedRows.contains($0.id)
         }.map(\.id))
@@ -275,19 +275,23 @@ struct ContentView: View {
                  ? "Removes the items saved in Clipboard history on this iPhone."
                  : "This removes activity records. You can still find received files in their saved folders.")
         }
-        .confirmationDialog("Delete file?", isPresented: Binding(get: { deletingReceivedFile != nil },
-                             set: { if !$0 { deletingReceivedFile = nil } }), titleVisibility: .visible) {
-            Button("Delete File", role: .destructive) {
-                guard let file = deletingReceivedFile else { return }
-                deletingReceivedFile = nil
-                client.deleteReceived(file) { error in
-                    if let error { actionError = error.localizedDescription }
+        .confirmationDialog("Remove received file?", isPresented: Binding(get: { removingReceivedItem != nil },
+                             set: { if !$0 { removingReceivedItem = nil } }), titleVisibility: .visible,
+                            presenting: removingReceivedItem) { item in
+            Button("Remove from Activity") { client.removeActivity([item.id]) }
+            if let file = item.fileReference, file.identity != nil {
+                Button("Delete File", role: .destructive) {
+                    client.deleteReceived(file) { error in
+                        if let error { actionError = error.localizedDescription }
+                    }
                 }
             }
-            Button("Cancel", role: .cancel) { deletingReceivedFile = nil }
-        } message: {
-            if let file = deletingReceivedFile {
-                Text("“\(file.name)” will be deleted from Files and removed from Activity.")
+            Button("Cancel", role: .cancel) { }
+        } message: { item in
+            if item.fileReference?.identity != nil {
+                Text("“\(item.title)”\nDeleting the file also removes it from Activity.")
+            } else {
+                Text(item.title)
             }
         }
         .confirmationDialog("Stop screen sharing?", isPresented: $confirmingStopBroadcast, titleVisibility: .visible) {
@@ -1331,14 +1335,8 @@ struct ContentView: View {
                         Label("Save to Photos", systemImage: "photo")
                     }
                 }
-                if reference.identity != nil {
-                    Button(role: .destructive) { deletingReceivedFile = reference } label: {
-                        Label("Delete File", systemImage: "trash")
-                    }
-                } else {
-                    Button(role: .destructive) { client.removeActivity([item.id]) } label: {
-                        Label("Remove from History", systemImage: "trash")
-                    }
+                Button(role: .destructive) { removingReceivedItem = item } label: {
+                    Label("Remove…", systemImage: "trash")
                 }
             }
         } else if !item.isFile {
@@ -1356,6 +1354,11 @@ struct ContentView: View {
             .buttonStyle(.plain)
         } else {
             ActivityRow(item: item, canOpen: false)
+                .contextMenu {
+                    Button(role: .destructive) { removingReceivedItem = item } label: {
+                        Label("Remove…", systemImage: "trash")
+                    }
+                }
         }
     }
 
@@ -1384,9 +1387,21 @@ struct ContentView: View {
                 historyRow(item)
                     .onAppear { if item.isReceivedFile { visibleReceivedRows.insert(item.id) } }
                     .onDisappear { if item.isReceivedFile { visibleReceivedRows.remove(item.id) } }
-            }
-            .onDelete { offsets in
-                client.removeActivity(Set(offsets.map { items[$0].id }))
+                    .swipeActions {
+                        if !selectingHistory {
+                            if item.isReceivedFile {
+                                Button { removingReceivedItem = item } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .accessibilityLabel("Remove file")
+                                .tint(.red)
+                            } else {
+                                Button(role: .destructive) { client.removeActivity([item.id]) } label: {
+                                    Label("Remove from Activity", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
             }
         } header: {
             HStack {
