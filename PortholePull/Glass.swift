@@ -137,6 +137,8 @@ struct PortholeIconLabelStyle: LabelStyle {
 
 struct OliveSegmentedPicker<Value: Hashable>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var indicator
     let label: String
     @Binding var selection: Value
     let options: [Value]
@@ -162,7 +164,14 @@ struct OliveSegmentedPicker<Value: Hashable>: View {
                             .foregroundStyle(selected ? PortholeColors.accent : Color.primary)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.horizontal, 4)
-                            .background(selected ? PortholeColors.badge : Color.clear, in: Capsule())
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(PortholeColors.accent.opacity(0.18))
+                                        .overlay { Capsule().strokeBorder(PortholeColors.accent.opacity(0.28)) }
+                                        .matchedGeometryEffect(id: "selection", in: indicator)
+                                }
+                            }
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -170,7 +179,8 @@ struct OliveSegmentedPicker<Value: Hashable>: View {
                 }
             }
             .padding(3)
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: selection)
+            .glassPanel(Capsule(), interactive: true)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(label)
         }
@@ -180,12 +190,13 @@ struct OliveSegmentedPicker<Value: Hashable>: View {
 /// A floating glass surface, such as the banner for a file that arrived.
 struct GlassPanel<S: Shape>: ViewModifier {
     let shape: S
+    var interactive = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: shape)
+            content.glassEffect(.regular.interactive(interactive), in: shape)
         } else {
             content.background(.regularMaterial, in: shape)
         }
@@ -213,7 +224,7 @@ struct LensGlass: ViewModifier {
 }
 
 extension View {
-    func glassPanel<S: Shape>(_ shape: S) -> some View {
-        modifier(GlassPanel(shape: shape))
+    func glassPanel<S: Shape>(_ shape: S, interactive: Bool = false) -> some View {
+        modifier(GlassPanel(shape: shape, interactive: interactive))
     }
 }
