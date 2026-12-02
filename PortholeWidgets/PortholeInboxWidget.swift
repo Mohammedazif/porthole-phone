@@ -249,7 +249,7 @@ private struct PortholeInboxWidgetView: View {
 
     private func mark(size: CGFloat) -> some View {
         Image("PortholeWidgetMark")
-            .renderingMode(.template)
+            .renderingMode(renderingMode == .fullColor && !isAccessory ? .original : .template)
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)

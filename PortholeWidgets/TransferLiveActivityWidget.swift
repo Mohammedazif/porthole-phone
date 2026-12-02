@@ -13,13 +13,12 @@ struct TransferLiveActivityWidget: Widget {
             // and how far it is (never cut), then the ring with Stop.
             HStack(spacing: 12) {
                 Image("PortholeWidgetMark")
-                    .renderingMode(.template)
+                    .renderingMode(.original)
                     .resizable()
                     .scaledToFit()
                     .padding(8)
                     .frame(width: 38, height: 38)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.black))
-                    .foregroundStyle(.white)
+                    .environment(\.colorScheme, .dark)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(context.state.name)
@@ -52,6 +51,7 @@ struct TransferLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     Image(systemName: context.attributes.incoming ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
                         .font(.title2)
+                        .foregroundStyle(PortholeColors.onDark)
                         .accessibilityHidden(true)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
@@ -73,6 +73,7 @@ struct TransferLiveActivityWidget: Widget {
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.incoming ? "arrow.down" : "arrow.up")
+                    .foregroundStyle(PortholeColors.onDark)
                     .accessibilityHidden(true)
             } compactTrailing: {
                 Ring(fraction: context.state.fraction, size: 18)
@@ -93,7 +94,7 @@ private struct Ring: View {
             Circle().stroke(.white.opacity(0.22), lineWidth: size / 9)
             Circle()
                 .trim(from: 0, to: max(0.02, min(1, fraction)))
-                .stroke(.white, style: StrokeStyle(lineWidth: size / 9, lineCap: .round))
+                .stroke(PortholeColors.onDark, style: StrokeStyle(lineWidth: size / 9, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: size, height: size)

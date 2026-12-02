@@ -264,11 +264,9 @@ final class ShareViewController: UIViewController {
         // The paired PC and what is happening with it.
         let icon = UIImageView(image: UIImage(systemName: "desktopcomputer",
                                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)))
-        icon.tintColor = .white
+        icon.tintColor = PortholeColors.accentUIColor
         icon.contentMode = .center
-        icon.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0x3A / 255, green: 0x3A / 255, blue: 0x3C / 255, alpha: 1)
-            : UIColor(red: 0x11 / 255, green: 0x11 / 255, blue: 0x11 / 255, alpha: 1) }
+        icon.backgroundColor = PortholeColors.badgeUIColor
         icon.layer.cornerRadius = 9
         icon.layer.cornerCurve = .continuous
         icon.clipsToBounds = true
@@ -280,7 +278,7 @@ final class ShareViewController: UIViewController {
         status.adjustsFontForContentSizeCategory = true
         status.textColor = .secondaryLabel
         status.numberOfLines = 0
-        statusDot.backgroundColor = .systemGreen
+        statusDot.backgroundColor = PortholeColors.accentUIColor
         statusDot.layer.cornerRadius = 3.5
         statusDot.isHidden = true
         let statusLine = UIStackView(arrangedSubviews: [statusDot, status])
@@ -337,7 +335,7 @@ final class ShareViewController: UIViewController {
         scroll.alwaysBounceVertical = true
         scroll.addSubview(details)
 
-        bar.progressTintColor = .label
+        bar.progressTintColor = PortholeColors.accentUIColor
         bar.trackTintColor = .tertiarySystemFill
         bar.accessibilityLabel = "Transfer progress"
         bar.isHidden = true
@@ -516,8 +514,8 @@ final class ShareViewController: UIViewController {
         configuration.buttonSize = .large
         configuration.title = title
         if !secondary {
-            configuration.baseBackgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .white : UIColor(white: 0.08, alpha: 1) }
-            configuration.baseForegroundColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
+            configuration.baseBackgroundColor = PortholeColors.primaryUIColor
+            configuration.baseForegroundColor = PortholeColors.onPrimaryUIColor
         } else {
             configuration.baseForegroundColor = .systemRed
         }
@@ -612,7 +610,7 @@ final class ShareViewController: UIViewController {
             labels.axis = .vertical
             labels.spacing = 1
             let mark = UIImageView(image: UIImage(systemName: "checkmark.circle.fill"))
-            mark.tintColor = .systemGreen
+            mark.tintColor = PortholeColors.accentUIColor
             mark.isHidden = true
             mark.isAccessibilityElement = true
             mark.accessibilityLabel = "Saved on PC"

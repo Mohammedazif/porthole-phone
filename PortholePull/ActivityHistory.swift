@@ -23,6 +23,11 @@ struct ActivityRecord: Identifiable, Codable, Equatable {
         guard incoming, let path else { return nil }
         return ReceivedFileReference(id: id, name: path)
     }
+
+    var receivedFileForDeletion: ReceivedFileReference? {
+        guard isReceivedFile, let file = fileReference, file.identity != nil else { return nil }
+        return file
+    }
 }
 
 /// History is independent of received files. Removing a record only removes

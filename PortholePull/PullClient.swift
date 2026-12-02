@@ -908,13 +908,17 @@ final class PullClient: ObservableObject {
         guard !ids.isEmpty else { return }
         historyQueue.async {
             guard self.historyLoaded else { return }
-            let kept = self.historyRecords.filter { !ids.contains($0.id) }
-            do {
-                self.historyRecords = try self.historyStore.save(kept)
-                ActivityThumbs.remove(Array(ids))
-                self.publishHistory()
-            } catch { self.reportHistory("Unable to update activity history.") }
+            do { try self.removeActivityRecords(ids) }
+            catch { self.reportHistory("Unable to update activity history.") }
         }
+    }
+
+    private func removeActivityRecords(_ ids: Set<UUID>) throws {
+        guard historyLoaded else { throw CocoaError(.fileWriteUnknown) }
+        let kept = historyRecords.filter { !ids.contains($0.id) }
+        historyRecords = try historyStore.save(kept)
+        ActivityThumbs.remove(Array(ids))
+        publishHistory()
     }
 
     func setClipboardHistoryEnabled(_ enabled: Bool) {
@@ -1153,17 +1157,42 @@ final class PullClient: ObservableObject {
         }
     }
 
-    func deleteReceived(_ reference: ReceivedFileReference, completion: @escaping (Error?) -> Void) {
+    func deleteReceived(_ items: [ActivityItem], completion: @escaping (String?) -> Void) {
         fileQueue.async {
-            do {
-                try self.fileStorage.deleteReceivedFile(reference)
-                self.removeActivity([reference.id])
-                DispatchQueue.main.async {
-                    if self.arrival?.reference?.id == reference.id { self.clearArrival() }
-                    completion(nil)
+            var deletedRecords = Set<UUID>()
+            var deletedFiles = Set<UUID>()
+            var firstError: Error?
+            for item in items {
+                guard let reference = item.receivedFileForDeletion else { continue }
+                do {
+                    try self.fileStorage.deleteReceivedFile(reference)
+                    deletedRecords.insert(item.id)
+                    deletedFiles.insert(reference.id)
+                } catch {
+                    if firstError == nil { firstError = error }
                 }
-            } catch {
-                DispatchQueue.main.async { completion(error) }
+            }
+
+            let result: String?
+            if deletedRecords.count == items.count {
+                result = nil
+            } else if deletedRecords.isEmpty {
+                result = firstError?.localizedDescription ?? "The selected files could not be verified for deletion."
+            } else {
+                result = "Deleted \(deletedRecords.count) of \(items.count) selected files. The remaining entries are still in Activity."
+            }
+
+            self.historyQueue.async { [deletedRecords, deletedFiles] in
+                var message = result
+                if !deletedRecords.isEmpty {
+                    do { try self.removeActivityRecords(deletedRecords) }
+                    catch { message = "Deleted \(deletedRecords.count) of \(items.count) selected files. Activity couldn’t be updated." }
+                }
+                let notice = message
+                DispatchQueue.main.async {
+                    if let id = self.arrival?.reference?.id, deletedFiles.contains(id) { self.clearArrival() }
+                    completion(notice)
+                }
             }
         }
     }

@@ -1,15 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Ink for the main action: near-black in light mode, white in dark mode, so the button
-/// never sinks into the background. onInk is the text on it.
-enum Ink {
-    static let fill = Color(UIColor { $0.userInterfaceStyle == .dark ? .white : UIColor(white: 0.07, alpha: 1) })
-    static let onFill = Color(UIColor { $0.userInterfaceStyle == .dark ? .black : .white })
-    /// The Share screen lens: ink in light mode, a raised grey in dark mode so it still
-    /// stands off the black page. Its white mark reads on both.
-    static let lens = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.18, alpha: 1)
-                                                                      : UIColor(white: 0.07, alpha: 1) })
+private enum GlassColors {
     /// Edge of a frosted button: bright on light pages, faint on dark ones.
     static let rim = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.16)
                                                                      : UIColor(white: 1, alpha: 0.7) })
@@ -20,7 +12,7 @@ enum Ink {
 // Liquid Glass on iOS 26, built with Xcode 26 or later. Older systems and older Xcode
 // builds get the frosted look Porthole had before, so the app still runs from iOS 17.
 
-/// A capsule button: glass, or prominent ink glass for the main action on a screen.
+/// A capsule button with an olive fill for the main action on a screen.
 struct GlassCapsuleButton: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
@@ -35,9 +27,9 @@ struct GlassCapsuleButton: View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             if prominent {
-                Button(action: action) { label.foregroundStyle(tint == nil ? Ink.onFill : Color.white) }
+                Button(action: action) { label.foregroundStyle(prominentInk) }
                     .buttonStyle(.glassProminent)
-                    .tint(tint ?? Ink.fill)
+                    .tint(tint ?? PortholeColors.primary)
                     .controlSize(.large)
             } else {
                 Button(action: action) { label }
@@ -53,9 +45,14 @@ struct GlassCapsuleButton: View {
         #endif
     }
 
+    private var prominentInk: Color { tint == nil ? PortholeColors.onPrimary : .white }
+
     private var label: some View {
         HStack(spacing: 8) {
-            if let systemImage { Image(systemName: systemImage) }
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .foregroundStyle(prominent ? prominentInk : tint ?? PortholeColors.accent)
+            }
             Text(title)
         }
         .font(compact ? .subheadline.weight(.semibold) : .headline)
@@ -71,16 +68,16 @@ struct GlassCapsuleButton: View {
                 .padding(.vertical, 8)
                 .padding(.horizontal, 16)
                 .frame(minHeight: 44)
-                .foregroundStyle(prominent ? (tint == nil ? Ink.onFill : Color.white) : (tint ?? Color.primary))
+                .foregroundStyle(prominent ? prominentInk : tint ?? Color.primary)
                 .background {
                     if prominent {
-                        Capsule().fill((tint ?? Ink.fill).opacity(0.92))
+                        Capsule().fill(tint ?? PortholeColors.primary)
                     } else {
                         Capsule().fill(.ultraThinMaterial)
                     }
                 }
-                .overlay { Capsule().strokeBorder(prominent ? Color.white.opacity(0.25) : Ink.rim, lineWidth: 1) }
-                .shadow(color: Ink.shadow, radius: 10, y: 4)
+                .overlay { Capsule().strokeBorder(prominent ? Color.white.opacity(0.25) : GlassColors.rim, lineWidth: 1) }
+                .shadow(color: GlassColors.shadow, radius: 10, y: 4)
         }
         .buttonStyle(.plain)
     }
@@ -111,6 +108,7 @@ struct GlassIconButton: View {
     private var symbol: some View {
         Image(systemName: systemImage)
             .font(.body.weight(.semibold))
+            .foregroundStyle(PortholeColors.accent)
             .frame(width: 22, height: 22)
     }
 
@@ -119,10 +117,63 @@ struct GlassIconButton: View {
             symbol
                 .frame(width: 44, height: 44)
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay { Circle().strokeBorder(Ink.rim, lineWidth: 1) }
+                .overlay { Circle().strokeBorder(GlassColors.rim, lineWidth: 1) }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+struct PortholeIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Label {
+            configuration.title
+        } icon: {
+            configuration.icon.foregroundStyle(PortholeColors.accent)
+        }
+        .labelStyle(.titleAndIcon)
+    }
+}
+
+struct OliveSegmentedPicker<Value: Hashable>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let label: String
+    @Binding var selection: Value
+    let options: [Value]
+    let title: (Value) -> String
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Picker(label, selection: $selection) {
+                ForEach(options, id: \.self) { option in
+                    Text(title(option)).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
+        } else {
+            HStack(spacing: 2) {
+                ForEach(options, id: \.self) { option in
+                    let selected = selection == option
+                    Button {
+                        selection = option
+                    } label: {
+                        Text(title(option))
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? PortholeColors.accent : Color.primary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .padding(.horizontal, 4)
+                            .background(selected ? PortholeColors.badge : Color.clear, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(label)
+        }
     }
 }
 

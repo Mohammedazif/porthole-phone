@@ -81,7 +81,7 @@ struct ContentView: View {
     @State private var selectingHistory = false
     @State private var selectedHistory = Set<UUID>()
     @State private var confirmingClearHistory = false
-    @State private var removingReceivedItem: ActivityRecord?
+    @State private var removingActivity: [ActivityRecord]?
     @State private var copiedItemID: UUID?
     @State private var actionError: String?
     @State private var selectedTab = 0
@@ -99,10 +99,18 @@ struct ContentView: View {
     private var visibleUnreadRecordIDs: Set<UUID> {
         guard selectedTab == 1, activityFilter == 0, scenePhase == .active,
               activeSheet == nil, lastSheet == nil, openingFile == nil, pendingFiles.isEmpty,
-              actionError == nil, !confirmingClearHistory, removingReceivedItem == nil else { return [] }
+              actionError == nil, !confirmingClearHistory, removingActivity == nil else { return [] }
         return Set(client.history.lazy.filter {
             $0.isUnreadReceivedFile && visibleReceivedRows.contains($0.id)
         }.map(\.id))
+    }
+
+    private var activityRemovalTitle: String {
+        guard let items = removingActivity, let first = items.first else { return "Remove from Activity?" }
+        if first.isReceivedFile {
+            return items.count == 1 ? "Remove received file?" : "Remove \(items.count) received files?"
+        }
+        return "Remove from Activity?"
     }
 
     private var version: String {
@@ -141,8 +149,6 @@ struct ContentView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(2)
         }
-        .tint(.primary)
-        .toggleStyle(SwitchToggleStyle(tint: Color(red: 0.14, green: 0.58, blue: 0.32)))
     }
 
     private var activeTabs: some View {
@@ -263,6 +269,9 @@ struct ContentView: View {
         .onChange(of: confirmingClearHistory) { _, confirming in
             if !confirming { presentNextSheet() }
         }
+        .onChange(of: removingActivity != nil) { _, confirming in
+            if !confirming { presentNextSheet() }
+        }
     }
 
     var body: some View {
@@ -275,24 +284,24 @@ struct ContentView: View {
                  ? "Removes the items saved in Clipboard history on this iPhone."
                  : "This removes activity records. You can still find received files in their saved folders.")
         }
-        .confirmationDialog("Remove received file?", isPresented: Binding(get: { removingReceivedItem != nil },
-                             set: { if !$0 { removingReceivedItem = nil } }), titleVisibility: .visible,
-                            presenting: removingReceivedItem) { item in
-            Button("Remove from Activity") { client.removeActivity([item.id]) }
-            if let file = item.fileReference, file.identity != nil {
-                Button("Delete File", role: .destructive) {
-                    client.deleteReceived(file) { error in
-                        if let error { actionError = error.localizedDescription }
+        .confirmationDialog(activityRemovalTitle, isPresented: Binding(get: { removingActivity != nil },
+                             set: { if !$0 { removingActivity = nil } }), titleVisibility: .visible,
+                            presenting: removingActivity) { items in
+            Button("Remove from Activity") {
+                client.removeActivity(Set(items.map(\.id)))
+                finishActivitySelection()
+            }
+            if items.contains(where: { $0.receivedFileForDeletion != nil }) {
+                Button(items.count == 1 ? "Delete File" : "Delete Files", role: .destructive) {
+                    client.deleteReceived(items) { message in
+                        if let message { actionError = message }
                     }
+                    finishActivitySelection()
                 }
             }
             Button("Cancel", role: .cancel) { }
-        } message: { item in
-            if item.fileReference?.identity != nil {
-                Text("“\(item.title)”\nDeleting the file also removes it from Activity.")
-            } else {
-                Text(item.title)
-            }
+        } message: { items in
+            Text(activityRemovalMessage(items))
         }
         .confirmationDialog("Stop screen sharing?", isPresented: $confirmingStopBroadcast, titleVisibility: .visible) {
             Button("Stop sharing", role: .destructive, action: stopBroadcast)
@@ -348,6 +357,8 @@ struct ContentView: View {
                 arrivalBanner(arrival)
             }
         }
+        .tint(PortholeColors.accent)
+        .toggleStyle(SwitchToggleStyle(tint: PortholeColors.enabledSwitch))
     }
 
     private func endSendBackgroundTask() {
@@ -451,7 +462,7 @@ struct ContentView: View {
 
     private func presentNextSheet() {
         guard scenePhase == .active, activeSheet == nil, lastSheet == nil,
-              openingFile == nil, actionError == nil, !confirmingClearHistory else { return }
+              openingFile == nil, actionError == nil, !confirmingClearHistory, removingActivity == nil else { return }
         if manualAfterScan {
             manualAfterScan = false
             prepareManualEntry(host: client.address)
@@ -717,8 +728,10 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 13) {
                         Image(systemName: "desktopcomputer")
                             .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(PortholeColors.accent)
                             .frame(width: 72, height: 72)
-                            .background(cardFill, in: RoundedRectangle(cornerRadius: 22))
+                            .background(PortholeColors.badge, in: RoundedRectangle(cornerRadius: 22))
+                            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(PortholeColors.badgeBorder) }
                             .accessibilityHidden(true)
                             .padding(.bottom, 8)
                         Text("Connect to your PC").font(.largeTitle.bold())
@@ -763,7 +776,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 ForEach(client.savedPCs) { pc in
                     if pc.id != client.savedPCs.first?.id { Divider().padding(.leading, 53) }
-                    pcRow(client.savedPCName(pc), detail: pc.id == client.selectedPCID ? "\(pc.host) · Selected" : pc.host) {
+                    pcRow(client.savedPCName(pc), detail: pc.host, selected: pc.id == client.selectedPCID) {
                         client.selectPC(pc.id)
                     }
                     .contextMenu { savedPCActions(pc) }
@@ -796,15 +809,22 @@ struct ContentView: View {
         }
     }
 
-    private func pcRow(_ title: String, detail: String?, action: @escaping () -> Void) -> some View {
+    private func pcRow(_ title: String, detail: String?, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 13) {
-                Image(systemName: "desktopcomputer").frame(width: 24)
+                Image(systemName: "desktopcomputer")
+                    .foregroundStyle(PortholeColors.accent)
+                    .frame(width: 24)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.subheadline.weight(.semibold))
                     if let detail { Text(detail).font(.footnote).foregroundStyle(.secondary) }
                 }
                 Spacer(minLength: 4)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(PortholeColors.accent)
+                        .accessibilityHidden(true)
+                }
                 Text("Connect").font(.footnote).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             }
@@ -814,6 +834,7 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var deviceTitle: String {
@@ -847,19 +868,14 @@ struct ContentView: View {
 
     private func connectedContent(stageHeight: CGFloat, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: compact ? 10 : 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Connected", systemImage: "circle.fill")
-                        .labelStyle(ConnectionStatusLabel())
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(colorScheme == .dark ? Color.green : Color(red: 0.09, green: 0.50, blue: 0.24))
-                    Text(deviceTitle).font(.title.bold()).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                }
-                Spacer()
-                GlassIconButton(systemImage: "arrow.up.arrow.down", label: "Switch PC") {
-                    prepareManualEntry(host: client.address)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Connected", systemImage: "circle.fill")
+                    .labelStyle(ConnectionStatusLabel())
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PortholeColors.accent)
+                Text(deviceTitle).font(.title.bold()).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .id(ConnectionJump.Target.connect)
 
             if client.receiveProgress != nil || client.widgetReceiveAttention != nil {
@@ -1039,6 +1055,7 @@ struct ContentView: View {
         VStack(spacing: 5) {
             Image(systemName: active ? "rectangle.on.rectangle" : "record.circle")
                 .font(.system(size: 29, weight: .medium))
+                .foregroundStyle(PortholeColors.onDark)
                 .accessibilityHidden(true)
             Text(active ? "Show broadcast" : "Share screen").font(.subheadline.weight(.semibold))
                 .multilineTextAlignment(.center)
@@ -1099,12 +1116,8 @@ struct ContentView: View {
             Text("Play sound on")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Picker("Play sound on", selection: soundModeBinding) {
-                ForEach(SoundMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
+            OliveSegmentedPicker(label: "Play sound on", selection: soundModeBinding,
+                                 options: SoundMode.allCases, title: { $0.label })
             Text(soundMode.help)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -1205,6 +1218,7 @@ struct ContentView: View {
         }
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
+        .tint(.red)
         .disabled(stoppingBroadcast)
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
@@ -1225,7 +1239,10 @@ struct ContentView: View {
         Button(action: action) {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    Image(systemName: icon).frame(width: 24).accessibilityHidden(true)
+                    Image(systemName: icon)
+                        .foregroundStyle(PortholeColors.accent)
+                        .frame(width: 24)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                         Text(detail)
@@ -1270,38 +1287,44 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
     private var activityPicker: some View {
-        let picker = Picker("Show", selection: $activityFilter) {
-            Text("Received").tag(0)
-            Text("Sent").tag(1)
-            Text("Clipboard").tag(2)
-        }
-        if dynamicTypeSize.isAccessibilitySize {
-            picker.pickerStyle(.menu)
-        } else {
-            picker.pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
-        }
+        let titles = ["Received", "Sent", "Clipboard"]
+        return OliveSegmentedPicker(label: "Show", selection: $activityFilter,
+                                    options: Array(titles.indices), title: { titles[$0] })
+            .listRowBackground(dynamicTypeSize.isAccessibilitySize ? nil : Color.clear)
+            .listRowInsets(dynamicTypeSize.isAccessibilitySize ? nil : EdgeInsets())
     }
 
     private func activitySelection(_ items: [ActivityRecord]) -> some View {
-        Section {
+        let selected = items.filter { selectedHistory.contains($0.id) }
+        return Section {
             HStack {
                 Button("Select all") { selectedHistory = Set(items.map(\.id)) }
-                    .disabled(items.isEmpty || selectedHistory.count == items.count)
+                    .disabled(items.isEmpty || selected.count == items.count)
                 Spacer()
-                Button("Delete (\(selectedHistory.count))", role: .destructive) {
-                    client.removeActivity(selectedHistory)
-                    selectedHistory.removeAll()
-                    selectingHistory = false
+                Button("Delete (\(selected.count))", role: .destructive) {
+                    removingActivity = selected
                 }
                 .foregroundStyle(.red)
-                .disabled(selectedHistory.isEmpty)
+                .disabled(selected.isEmpty)
             }
             .buttonStyle(.borderless)
         }
+    }
+
+    private func finishActivitySelection() {
+        selectedHistory.removeAll()
+        selectingHistory = false
+    }
+
+    private func activityRemovalMessage(_ items: [ActivityRecord]) -> String {
+        let fileCount = items.lazy.filter { $0.receivedFileForDeletion != nil }.count
+        if items.count == 1, let item = items.first {
+            return fileCount == 1 ? "“\(item.title)”\nDeleting the file also removes it from Activity." : item.title
+        }
+        if fileCount == 0 { return "Removes the \(items.count) selected entries from Activity." }
+        if fileCount == items.count { return "Delete Files removes the \(fileCount) selected files from Files and Activity." }
+        return "Delete Files removes \(fileCount) of the \(items.count) selected files and their Activity entries."
     }
 
     @ViewBuilder
@@ -1313,6 +1336,7 @@ struct ContentView: View {
             } label: {
                 HStack {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? PortholeColors.accent : Color.secondary)
                         .accessibilityHidden(true)
                     ActivityRow(item: item, canOpen: false)
                 }
@@ -1335,7 +1359,7 @@ struct ContentView: View {
                         Label("Save to Photos", systemImage: "photo")
                     }
                 }
-                Button(role: .destructive) { removingReceivedItem = item } label: {
+                Button(role: .destructive) { removingActivity = [item] } label: {
                     Label("Remove…", systemImage: "trash")
                 }
             }
@@ -1355,7 +1379,7 @@ struct ContentView: View {
         } else {
             ActivityRow(item: item, canOpen: false)
                 .contextMenu {
-                    Button(role: .destructive) { removingReceivedItem = item } label: {
+                    Button(role: .destructive) { removingActivity = [item] } label: {
                         Label("Remove…", systemImage: "trash")
                     }
                 }
@@ -1389,17 +1413,17 @@ struct ContentView: View {
                     .onDisappear { if item.isReceivedFile { visibleReceivedRows.remove(item.id) } }
                     .swipeActions {
                         if !selectingHistory {
-                            if item.isReceivedFile {
-                                Button { removingReceivedItem = item } label: {
-                                    Image(systemName: "trash")
+                            Button {
+                                if item.isReceivedFile {
+                                    removingActivity = [item]
+                                } else {
+                                    client.removeActivity([item.id])
                                 }
-                                .accessibilityLabel("Remove file")
-                                .tint(.red)
-                            } else {
-                                Button(role: .destructive) { client.removeActivity([item.id]) } label: {
-                                    Label("Remove from Activity", systemImage: "trash")
-                                }
+                            } label: {
+                                Image(systemName: "trash")
                             }
+                            .accessibilityLabel(item.isReceivedFile ? "Remove file" : "Remove from Activity")
+                            .tint(.red)
                         }
                     }
             }
@@ -1471,6 +1495,7 @@ struct ContentView: View {
         } label: {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                 .font(.subheadline.weight(.medium))
+                .foregroundStyle(PortholeColors.accent)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -1484,8 +1509,9 @@ struct ContentView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "desktopcomputer")
                         .font(.title3)
+                        .foregroundStyle(PortholeColors.accent)
                         .frame(width: 46, height: 46)
-                        .background(cardFill, in: RoundedRectangle(cornerRadius: 14))
+                        .background(PortholeColors.badge, in: RoundedRectangle(cornerRadius: 14))
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(client.linked || client.savedPC != nil ? deviceTitle : "No PC connected")
@@ -1505,6 +1531,7 @@ struct ContentView: View {
                     }
                 } label: {
                     Label("Appearance", systemImage: "circle.lefthalf.filled")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
             }
 
@@ -1515,6 +1542,7 @@ struct ContentView: View {
                     }
                 } label: {
                     Label("Play sound on", systemImage: "speaker.wave.2")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
             } header: {
                 Text("Screen and audio")
@@ -1531,20 +1559,25 @@ struct ContentView: View {
                     ConnectionSettings(feature: .input, client: client, index: index, input: input)
                 } label: {
                     Label("Mouse and keyboard", systemImage: "computermouse")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
                 NavigationLink {
                     ConnectionSettings(feature: .photos, client: client, index: index, input: input)
                 } label: {
                     LabeledContent {
                         Text(index.accessLabel)
-                    } label: { Label("Photo access", systemImage: "photo") }
+                    } label: {
+                        Label("Photo access", systemImage: "photo").labelStyle(PortholeIconLabelStyle())
+                    }
                 }
                 NavigationLink {
                     ConnectionSettings(feature: .clipboard, client: client, index: index, input: input)
                 } label: {
                     LabeledContent {
                         Text(client.clipboardSyncEnabled ? "On" : "Off")
-                    } label: { Label("Clipboard sync", systemImage: "clipboard") }
+                    } label: {
+                        Label("Clipboard sync", systemImage: "clipboard").labelStyle(PortholeIconLabelStyle())
+                    }
                 }
             }
 
@@ -1555,6 +1588,7 @@ struct ContentView: View {
                         Text(client.saveFolderName).font(.footnote).foregroundStyle(.secondary)
                     }
                 } icon: { Image(systemName: "folder") }
+                .labelStyle(PortholeIconLabelStyle())
                 Button("Choose another folder", systemImage: "folder.badge.plus") { showSheet(.saveFolder) }
                 if client.usesCustomSaveFolder {
                     Button("Use default folder") { client.resetSaveFolder() }
@@ -1563,6 +1597,7 @@ struct ContentView: View {
                     transferStorage
                 } label: {
                     Label("Manage storage", systemImage: "internaldrive")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
                 if !client.storageMessage.isEmpty {
                     Text(client.storageMessage).font(.footnote).foregroundStyle(.secondary)
@@ -1579,6 +1614,7 @@ struct ContentView: View {
                     set: client.setFileNotificationsEnabled
                 )) {
                     Label("File notifications", systemImage: "bell")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
                 .disabled(client.notificationAuthorization == .denied)
             } footer: {
@@ -1597,6 +1633,7 @@ struct ContentView: View {
                                     Text(savedPCDetail(pc)).font(.footnote).foregroundStyle(.secondary)
                                 }
                             } icon: { Image(systemName: "desktopcomputer") }
+                            .labelStyle(PortholeIconLabelStyle())
                             Spacer()
                             if pc.id == client.selectedPCID {
                                 Image(systemName: "checkmark").foregroundStyle(.tint)
@@ -1617,7 +1654,7 @@ struct ContentView: View {
                         } label: {
                             Label("Rename", systemImage: "pencil")
                         }
-                        .tint(.blue)
+                        .tint(PortholeColors.accent)
                     }
                     .contextMenu { savedPCActions(pc) }
                 }
@@ -1852,6 +1889,20 @@ struct ContentView: View {
                 AccessibilityNotification.Announcement(error).post()
             })
             .ignoresSafeArea(edges: .bottom)
+            .overlay {
+                if !cameraUnavailable {
+                    GeometryReader { geometry in
+                        let side = min(geometry.size.width, geometry.size.height) * 0.64
+                        RoundedRectangle(cornerRadius: 22)
+                            .strokeBorder(PortholeColors.onDark, lineWidth: 2)
+                            .shadow(color: .black.opacity(0.65), radius: 2)
+                            .frame(width: side, height: side)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 12) {
                     Text(scanError ?? "Point your camera at the connection QR code in Porthole on your PC.")
@@ -1921,10 +1972,20 @@ struct ContentView: View {
 
     private func arrivalBanner(_ arrival: PullClient.Arrival) -> some View {
         HStack(spacing: 12) {
-            if let reference = arrival.reference {
-                ActivityFileThumb(id: reference.id, name: arrival.name) { nil }
-            } else {
-                FileMark(name: arrival.name, file: arrival.file)
+            Group {
+                if let reference = arrival.reference {
+                    ActivityFileThumb(id: reference.id, name: arrival.name) { nil }
+                } else {
+                    FileMark(name: arrival.name, file: arrival.file)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "arrow.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(PortholeColors.accent)
+                    .frame(width: 20, height: 20)
+                    .background(PortholeColors.badge, in: Circle())
+                    .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(arrival.name) received")

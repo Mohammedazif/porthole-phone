@@ -39,7 +39,13 @@ struct ConnectionSettings: View {
         }
         .navigationTitle(feature.title)
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if feature == .photos { index.refreshIfNeeded() } }
+        .onAppear {
+            switch feature {
+            case .input: input.refresh()
+            case .photos: index.refreshIfNeeded()
+            case .clipboard: break
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if feature == .photos, phase == .active { index.refreshIfNeeded() }
         }
@@ -72,33 +78,37 @@ struct ConnectionSettings: View {
                     set: { client.setInputScreenSharingOnly($0) }
                 ))
                 .disabled(!client.inputControlsEnabled)
-                LabeledContent("Status", value: client.inputControlSummary)
+                if client.inputControlsEnabled {
+                    LabeledContent("Status", value: client.inputControlSummary)
+                }
             } header: {
                 Text("PC controls")
             } footer: {
-                if client.linked && (!client.inputControlSupported || !client.inputVerificationSupported) {
-                    Text("Update Porthole on \(client.computerName) to apply these preferences.")
+                if client.inputControlsEnabled && client.linked &&
+                    (!client.inputControlSupported || !client.inputVerificationSupported) {
+                    Text("Update Porthole on your PC to use these controls.")
                 }
             }
-            Section("Input devices on iPhone") {
+            Section {
                 LabeledContent("Mouse", value: input.mouseNames.isEmpty
                                ? (input.mouseConnected ? "Connected" : "Not detected")
                                : input.mouseNames.joined(separator: ", "))
                 LabeledContent("Keyboard", value: input.keyboardName ?? (input.keyboardConnected ? "Connected" : "Not detected"))
-                Button("Refresh device status") { input.refresh() }
-            }
-            Section {
-                Text("Select Set up controls in Porthole on \(client.computerName), then pair in Bluetooth settings.")
             } header: {
-                Text("Bluetooth pairing")
+                Text("Input devices on iPhone")
+            } footer: {
+                if client.inputControlsEnabled && client.linked && client.inputControlSupported &&
+                    client.inputVerificationSupported && client.inputVerificationStatus != .verified {
+                    Text("Choose **Set up controls** in Porthole on your PC. Then select your PC in **Settings → Bluetooth** on your iPhone.")
+                }
             }
             Section {
-                Button("AssistiveTouch settings") { openAccessibilitySettings(dwell: false) }
-                Button("Dwell Control settings") { openAccessibilitySettings(dwell: true) }
+                Button("AssistiveTouch") { openAccessibilitySettings(dwell: false) }
+                Button("Dwell Control") { openAccessibilitySettings(dwell: true) }
             } header: {
                 Text("Pointer control")
             } footer: {
-                Text("Enable AssistiveTouch for pointer control.")
+                Text("Turn AssistiveTouch on and Dwell Control off.")
             }
         }
     }

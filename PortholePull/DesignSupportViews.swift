@@ -69,7 +69,7 @@ struct ClipboardHistorySheet: View {
                         if copied {
                             Text("Copied to this iPhone. Ready to paste.")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(PortholeColors.accent)
                         }
                     } else {
                         Text("The full content of this item is unavailable. Older app versions kept only a summary; newer items keep their text or image for copying again.")
@@ -124,11 +124,11 @@ struct SendChoiceSheet: View {
         NavigationStack {
             VStack(spacing: 16) {
                 VStack(spacing: 0) {
-                    row("Photo Library", "Photos and videos", systemImage: "photo.on.rectangle", tint: .orange) {
+                    row("Photo Library", "Photos and videos", systemImage: "photo.on.rectangle") {
                         choose(.photoLibrary)
                     }
                     Divider().padding(.leading, 74)
-                    row("Files", "Documents and other files", systemImage: "folder.fill", tint: .blue) {
+                    row("Files", "Documents and other files", systemImage: "folder.fill") {
                         choose(.files)
                     }
                 }
@@ -148,15 +148,15 @@ struct SendChoiceSheet: View {
         .presentationDetents([.height(300)])
     }
 
-    private func row(_ title: String, _ detail: String, systemImage: String, tint: Color,
+    private func row(_ title: String, _ detail: String, systemImage: String,
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
                 Image(systemName: systemImage)
                     .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(PortholeColors.accent)
                     .frame(width: 44, height: 44)
-                    .background(tint.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(PortholeColors.badge, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary)
@@ -290,9 +290,9 @@ struct SendFilesSheet: View {
             HStack(spacing: 12) {
                 Image(systemName: "desktopcomputer")
                     .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Color(.systemBackground))
+                    .foregroundStyle(PortholeColors.accent)
                     .frame(width: 40, height: 40)
-                    .background(Color(.label), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .background(PortholeColors.badge, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("To").font(.footnote).foregroundStyle(.secondary)
@@ -311,7 +311,7 @@ struct SendFilesSheet: View {
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                 }
                 ProgressView(value: sender.progress)
-                    .tint(.primary)
+                    .tint(PortholeColors.accent)
                     .accessibilityLabel("Sent")
                 if sender.phase == .sending, let left = sender.secondsLeft {
                     Text(Self.remaining(left)).font(.subheadline).foregroundStyle(.secondary)
@@ -337,7 +337,7 @@ struct SendFilesSheet: View {
                     .truncationMode(.middle)
                 Text(status(item))
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(item.sent ? Color.green : item.id == sender.activeItemID ? Color.primary : Color.secondary)
+                    .foregroundStyle(item.sent || item.id == sender.activeItemID ? PortholeColors.accent : Color.secondary)
             }
             Spacer(minLength: 8)
             Text(bytes(item.bytes))
