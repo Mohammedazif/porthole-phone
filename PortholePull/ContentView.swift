@@ -1141,7 +1141,7 @@ struct ContentView: View {
     private func sharingDetails(diameter: CGFloat) -> some View {
         VStack(spacing: 12) {
             HStack {
-                GlassIconButton(systemImage: "chevron.left", label: "Back") { hideSharing = true }
+                GlassIconButton(systemImage: "chevron.backward", label: "Back") { hideSharing = true }
                 Spacer()
                 Label(broadcastLabel, systemImage: isLive && !stoppingBroadcast ? "dot.radiowaves.left.and.right" : "clock")
                     .font(.footnote.weight(.semibold))

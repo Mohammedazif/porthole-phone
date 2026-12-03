@@ -333,6 +333,8 @@ final class ShareViewController: UIViewController {
         details.translatesAutoresizingMaskIntoConstraints = false
         let scroll = UIScrollView()
         scroll.alwaysBounceVertical = true
+        scroll.showsVerticalScrollIndicator = false
+        scroll.showsHorizontalScrollIndicator = false
         scroll.addSubview(details)
 
         bar.progressTintColor = PortholeColors.accentUIColor

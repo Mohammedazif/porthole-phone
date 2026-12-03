@@ -96,6 +96,7 @@ struct GlassIconButton: View {
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
                 .controlSize(.large)
+                .tint(PortholeColors.accent)
                 .accessibilityLabel(label)
         } else {
             frosted
@@ -108,7 +109,8 @@ struct GlassIconButton: View {
     private var symbol: some View {
         Image(systemName: systemImage)
             .font(.body.weight(.semibold))
-            .foregroundStyle(PortholeColors.accent)
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(PortholeColors.accent, PortholeColors.accent)
             .frame(width: 22, height: 22)
     }
 
