@@ -1589,7 +1589,12 @@ struct ContentView: View {
                     }
                 } icon: { Image(systemName: "folder") }
                 .labelStyle(PortholeIconLabelStyle())
-                Button("Choose another folder", systemImage: "folder.badge.plus") { showSheet(.saveFolder) }
+                Button {
+                    showSheet(.saveFolder)
+                } label: {
+                    Label("Choose another folder", systemImage: "folder.badge.plus")
+                        .labelStyle(PortholeIconLabelStyle())
+                }
                 if client.usesCustomSaveFolder {
                     Button("Use default folder") { client.resetSaveFolder() }
                 }
@@ -1636,7 +1641,7 @@ struct ContentView: View {
                             .labelStyle(PortholeIconLabelStyle())
                             Spacer()
                             if pc.id == client.selectedPCID {
-                                Image(systemName: "checkmark").foregroundStyle(.tint)
+                                Image(systemName: "checkmark").foregroundStyle(PortholeColors.accent)
                                     .accessibilityLabel("Selected")
                             }
                         }
@@ -1658,7 +1663,12 @@ struct ContentView: View {
                     }
                     .contextMenu { savedPCActions(pc) }
                 }
-                Button("Add PC", systemImage: "plus") { openScanner() }
+                Button {
+                    openScanner()
+                } label: {
+                    Label("Add PC", systemImage: "plus")
+                        .labelStyle(PortholeIconLabelStyle())
+                }
             } header: {
                 Text("Saved PCs")
             } footer: {
@@ -1666,8 +1676,11 @@ struct ContentView: View {
             }
 
             Section {
-                Button("Help and connection tips", systemImage: "questionmark.circle") {
+                Button {
                     actionError = "Open Porthole on your PC and connect both devices to the same Wi-Fi."
+                } label: {
+                    Label("Help and connection tips", systemImage: "questionmark.circle")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
                 if client.savedPCs.isEmpty, client.savedPC != nil {
                     Button("Forget \(deviceTitle)", role: .destructive) { client.forgetPC() }
@@ -1686,8 +1699,11 @@ struct ContentView: View {
         let resumeNote = Text("Interrupted transfers can resume for up to 6 hours.")
         return List {
             Section {
-                Button("Clear cache", systemImage: "trash") {
+                Button {
                     confirmingClearCache = true
+                } label: {
+                    Label("Clear cache", systemImage: "trash")
+                        .labelStyle(PortholeIconLabelStyle())
                 }
                 .disabled(client.clearingCache)
                 .confirmationDialog("Clear cache?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
@@ -1708,6 +1724,7 @@ struct ContentView: View {
                             Text(ByteCountFormatter.string(fromByteCount: client.unfinishedReceiveBytes, countStyle: .file))
                         } label: {
                             Label("Unfinished receives", systemImage: "arrow.down.circle")
+                                .labelStyle(PortholeIconLabelStyle())
                         }
                     }
                 }

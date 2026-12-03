@@ -131,7 +131,9 @@ struct PortholeIconLabelStyle: LabelStyle {
         Label {
             configuration.title
         } icon: {
-            configuration.icon.foregroundStyle(PortholeColors.accent)
+            configuration.icon
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(PortholeColors.accent)
         }
         .labelStyle(.titleAndIcon)
     }
@@ -155,37 +157,80 @@ struct OliveSegmentedPicker<Value: Hashable>: View {
             }
             .pickerStyle(.menu)
         } else {
-            HStack(spacing: 2) {
-                ForEach(options, id: \.self) { option in
-                    let selected = selection == option
-                    Button {
-                        selection = option
-                    } label: {
-                        Text(title(option))
-                            .font(.subheadline.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? PortholeColors.accent : Color.primary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .padding(.horizontal, 4)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(PortholeColors.accent.opacity(0.18))
-                                        .overlay { Capsule().strokeBorder(PortholeColors.accent.opacity(0.28)) }
-                                        .matchedGeometryEffect(id: "selection", in: indicator)
-                                }
-                            }
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-            .padding(3)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: selection)
-            .glassPanel(Capsule(), interactive: true)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(label)
+            track
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(label)
         }
+    }
+
+    private var segments: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = selection == option
+                Button {
+                    selection = option
+                } label: {
+                    Text(title(option))
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? PortholeColors.accent : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .padding(.horizontal, 4)
+                        .background {
+                            if selected { selectionIndicator }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: selection)
+    }
+
+    @ViewBuilder
+    private var track: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 0) {
+                segments
+            }
+            .background(.thinMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Color.primary.opacity(0.12))
+                    .allowsHitTesting(false)
+            }
+        } else {
+            segments.background(.regularMaterial, in: Capsule())
+        }
+        #else
+        segments.background(.regularMaterial, in: Capsule())
+        #endif
+    }
+
+    @ViewBuilder
+    private var selectionIndicator: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Capsule()
+                .fill(.clear)
+                .glassEffect(.regular.tint(PortholeColors.primary.opacity(0.36)).interactive(), in: Capsule())
+                .glassEffectID("selection", in: indicator)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        } else {
+            frostedSelection
+        }
+        #else
+        frostedSelection
+        #endif
+    }
+
+    private var frostedSelection: some View {
+        Capsule()
+            .fill(PortholeColors.accent.opacity(0.18))
+            .overlay { Capsule().strokeBorder(PortholeColors.accent.opacity(0.28)) }
+            .matchedGeometryEffect(id: "selection", in: indicator)
     }
 }
 
