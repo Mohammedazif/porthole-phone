@@ -141,8 +141,6 @@ struct PortholeIconLabelStyle: LabelStyle {
 
 struct OliveSegmentedPicker<Value: Hashable>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var indicator
     let label: String
     @Binding var selection: Value
     let options: [Value]
@@ -157,80 +155,63 @@ struct OliveSegmentedPicker<Value: Hashable>: View {
             }
             .pickerStyle(.menu)
         } else {
-            track
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(label)
+            NativeSegmentedPicker(label: label, selection: $selection, options: options, title: title)
         }
     }
+}
 
-    private var segments: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.self) { option in
-                let selected = selection == option
-                Button {
-                    selection = option
-                } label: {
-                    Text(title(option))
-                        .font(.subheadline.weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? PortholeColors.accent : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .padding(.horizontal, 4)
-                        .background {
-                            if selected { selectionIndicator }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+private struct NativeSegmentedPicker<Value: Hashable>: UIViewRepresentable {
+    let label: String
+    @Binding var selection: Value
+    let options: [Value]
+    let title: (Value) -> String
+
+    final class Coordinator {
+        var titles: [String] = []
+        var select: ((Int) -> Void)?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let titles = options.map(title)
+        let control = UISegmentedControl(items: titles)
+        let coordinator = context.coordinator
+        coordinator.titles = titles
+        // Keep UIKit's material and movement. Only the selected title uses the app accent.
+        control.setTitleTextAttributes([.foregroundColor: PortholeColors.accentUIColor], for: .selected)
+        control.addAction(UIAction { [weak control] _ in
+            if let control { coordinator.select?(control.selectedSegmentIndex) }
+        }, for: .valueChanged)
+        return control
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        control.accessibilityLabel = label
+        let titles = options.map(title)
+        if context.coordinator.titles != titles {
+            control.removeAllSegments()
+            for (index, title) in titles.enumerated() {
+                control.insertSegment(withTitle: title, at: index, animated: false)
             }
+            context.coordinator.titles = titles
         }
-        .padding(4)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: selection)
+        context.coordinator.select = { index in
+            guard options.indices.contains(index) else { return }
+            selection = options[index]
+        }
+        let index = options.firstIndex(of: selection) ?? UISegmentedControl.noSegment
+        if control.selectedSegmentIndex != index {
+            control.selectedSegmentIndex = index
+        }
     }
 
-    @ViewBuilder
-    private var track: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 0) {
-                segments
-            }
-            .background(.thinMaterial, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(Color.primary.opacity(0.12))
-                    .allowsHitTesting(false)
-            }
-        } else {
-            segments.background(.regularMaterial, in: Capsule())
-        }
-        #else
-        segments.background(.regularMaterial, in: Capsule())
-        #endif
-    }
-
-    @ViewBuilder
-    private var selectionIndicator: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            Capsule()
-                .fill(.clear)
-                .glassEffect(.regular.tint(PortholeColors.primary.opacity(0.36)).interactive(), in: Capsule())
-                .glassEffectID("selection", in: indicator)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        } else {
-            frostedSelection
-        }
-        #else
-        frostedSelection
-        #endif
-    }
-
-    private var frostedSelection: some View {
-        Capsule()
-            .fill(PortholeColors.accent.opacity(0.18))
-            .overlay { Capsule().strokeBorder(PortholeColors.accent.opacity(0.28)) }
-            .matchedGeometryEffect(id: "selection", in: indicator)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        let size = uiView.intrinsicContentSize
+        let width = proposal.width ?? size.width
+        return CGSize(width: width.isFinite ? width : size.width, height: max(44, size.height))
     }
 }
 
