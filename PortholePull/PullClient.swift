@@ -2066,7 +2066,7 @@ final class PullClient: ObservableObject {
         greeted = true
         // The tag goes first, so a new pairing (PAIR follows RESUME 2) can replace
         // this iPhone's earlier one on the PC.
-        send(DeviceTag.line(for: verified) + "RESUME?\n")
+        send(DeviceTag.line(for: verified) + WiFiAddress.line() + "RESUME?\n")
         // Lines for the PC's log: what happened on this iPhone.
         DiagnosticLog.setSink { [weak self] line in
             self?.queue.async {
