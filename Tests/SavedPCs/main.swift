@@ -52,6 +52,20 @@ _ = registry.remember(home.reached(at: "192.168.1.77"))
 _ = registry.remember(home.reached(at: "100.101.102.103"))
 _ = registry.remember(moved)
 
+// The PC reports its own addresses (Tailscale too): saved after the verified one.
+var reported = SavedPCRegistry()
+_ = reported.remember(home)
+require(reported.learnAddresses(["192.168.1.20", "100.70.1.2", "127.0.0.1", "169.254.3.4", "bogus", "1.2.3"], for: home) &&
+        reported.pc(homeID)?.addresses == ["192.168.1.20", "100.70.1.2"], "Reported addresses join, unusable ones don't")
+require(!reported.learnAddresses(["100.70.1.2"], for: home), "Nothing new, nothing saved")
+require(!reported.learnAddresses(["10.0.0.5"], for: work), "Only a saved PC learns addresses")
+require(reported.learnAddresses(["100.70.9.9"], for: home) &&
+        reported.pc(homeID)?.addresses == ["192.168.1.20", "100.70.9.9", "100.70.1.2"],
+        "A newly reported address comes before older ones")
+require(SavedPCRegistry.isReachableIPv4("100.68.164.118") && !SavedPCRegistry.isReachableIPv4("0.0.0.0") &&
+        !SavedPCRegistry.isReachableIPv4("192.168.1.256") && !SavedPCRegistry.isReachableIPv4("1.2.3.4.5"),
+        "Only usable IPv4 addresses")
+
 // A different certificate at the same pairing ID is a different PC.
 let replaced = TrustedPeer(host: home.host, name: home.name, fingerprint: pinB, id: UUID(), pairingID: home.stableID)
 require(registry.pc(matching: replaced) == nil, "A changed certificate never matches a saved PC")

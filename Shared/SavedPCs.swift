@@ -154,6 +154,28 @@ struct SavedPCRegistry: Codable, Equatable {
         return removed
     }
 
+    /// The addresses the PC reports for itself (ADDRESSES), such as its Tailscale
+    /// address: tried with the verified ones, so one QR scan on Wi-Fi also finds
+    /// the PC over Tailscale. Every connection still checks the pinned certificate.
+    /// False when nothing changed.
+    @discardableResult
+    mutating func learnAddresses(_ reported: [String], for peer: TrustedPeer) -> Bool {
+        guard let index = pcs.firstIndex(where: { $0.matches(peer) }) else { return false }
+        let usable = reported.filter(Self.isReachableIPv4)
+        let others = Self.otherHosts(than: pcs[index].host, from: usable + pcs[index].addresses.dropFirst())
+        guard others != pcs[index].otherHosts else { return false }
+        pcs[index].otherHosts = others
+        return true
+    }
+
+    /// A dotted IPv4 address other than loopback, link-local or unspecified.
+    static func isReachableIPv4(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        let values = parts.compactMap { $0.count <= 3 && $0.allSatisfy(\.isNumber) ? Int($0) : nil }
+        guard parts.count == 4, values.count == 4, values.allSatisfy({ (0...255).contains($0) }) else { return false }
+        return values[0] != 127 && values[0] != 0 && !(values[0] == 169 && values[1] == 254)
+    }
+
     @discardableResult
     mutating func setUploadGrant(_ grant: String, for peer: TrustedPeer) -> Bool {
         guard TrustedPeer.isChannelTicket(grant), let index = pcs.firstIndex(where: { $0.matches(peer) }) else { return false }

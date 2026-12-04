@@ -2139,7 +2139,7 @@ final class PullClient: ObservableObject {
             self.refreshNotificationPermission(promptIfNeeded: true)
         }
         if peer.resumable { send("FILES 2\nFILES 3\nQUEUE 1\n") }
-        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\nAPNS?\n")
+        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\nAPNS?\nADDRESSES?\n")
         let capabilities = pendingPairingCapabilities
         pendingPairingCapabilities.removeAll()
         for capability in capabilities { handle(capability) }
@@ -2172,6 +2172,17 @@ final class PullClient: ObservableObject {
             if line == "SYNC READY" || line == "INPUT READY" || line == "SOUND READY" || line == "VOLUME READY",
                !pendingPairingCapabilities.contains(line) {
                 pendingPairingCapabilities.append(line)
+            }
+            return
+        }
+        if line == "ADDRESSES" || line.hasPrefix("ADDRESSES ") {
+            // The PC's other addresses (Tailscale): this PC is found there later too.
+            let reported = line.split(separator: " ").dropFirst().map(String.init)
+            DispatchQueue.main.async {
+                guard self.fileSendPeer?.id == peer.id else { return }
+                var preview = self.savedPCRegistry
+                guard preview.learnAddresses(reported, for: peer) else { return }
+                self.changeSavedPCs { _ = $0.learnAddresses(reported, for: peer) }
             }
             return
         }
