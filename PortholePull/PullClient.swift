@@ -1678,6 +1678,7 @@ final class PullClient: ObservableObject {
         let token = credentials[reconnectAttempt % credentials.count]
         let recoverAddress = reconnectAttempt <= 1 || reconnectAttempt % 4 == 0
         let peer = requestedPeer.newSession(host: requestedPeer.host)
+        let otherHosts = savedPCRegistry.pc(matching: peer)?.addresses.filter { $0 != peer.host } ?? []
         self.requestedPeer = peer
         reconnectWork?.cancel()
         reconnectWork = nil
@@ -1699,7 +1700,7 @@ final class PullClient: ObservableObject {
             self.transportPeer = peer
             if savedKey != nil {
                 let search = SavedPCConnection(peer: peer, port: 47731, queue: self.queue,
-                                               recoverAddress: recoverAddress)
+                                               recoverAddress: recoverAddress, otherHosts: otherHosts)
                 self.savedPCSearch = search
                 search.start { [weak self] result in
                     guard let self else { return }

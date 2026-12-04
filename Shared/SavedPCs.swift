@@ -13,6 +13,9 @@ struct SavedPC: Codable, Equatable, Identifiable {
     /// The last address the PC was verified at. Bonjour only suggests addresses;
     /// a new one is saved after the pinned certificate matches there.
     var host: String
+    /// Other addresses the PC was verified at, most recent first: the same PC
+    /// on another network, such as Tailscale. Tried together with `host`.
+    var otherHosts: [String]?
     var resumable: Bool
     var inboxVersion: Int?
     /// This PC's upload grant: its file ticket, good only for its inbox (port 47733).
@@ -21,6 +24,9 @@ struct SavedPC: Codable, Equatable, Identifiable {
     var lastVerified: Date?
 
     var id: String { "\(pairingID.uuidString.lowercased())/\(fingerprint)" }
+
+    /// Every address to try, the last verified one first.
+    var addresses: [String] { [host] + (otherHosts ?? []).filter { $0 != host } }
 
     var name: String {
         if let alias, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alias }
@@ -57,6 +63,14 @@ struct SavedPCRegistry: Codable, Equatable {
     static let currentVersion = 1
     static let limit = 8
     static let nameLimit = 40
+    static let otherHostLimit = 4
+
+    /// The addresses other than `host`, most recent first, without repeats.
+    static func otherHosts(than host: String, from addresses: [String]) -> [String]? {
+        var seen: Set<String> = [host]
+        let others = addresses.filter { seen.insert($0).inserted }
+        return others.isEmpty ? nil : Array(others.prefix(otherHostLimit))
+    }
 
     var version = SavedPCRegistry.currentVersion
     var pcs: [SavedPC] = []
@@ -88,6 +102,7 @@ struct SavedPCRegistry: Codable, Equatable {
         let computerName = TrustedPeer.computerName(peer.name) ?? peer.name
         if let index = pcs.firstIndex(where: { $0.matches(peer) }) {
             pcs[index].computerName = computerName
+            pcs[index].otherHosts = Self.otherHosts(than: peer.host, from: pcs[index].addresses)
             pcs[index].host = peer.host
             pcs[index].resumable = pcs[index].resumable || peer.resumable
             if let version = peer.inboxVersion { pcs[index].inboxVersion = max(version, pcs[index].inboxVersion ?? 0) }
@@ -98,8 +113,10 @@ struct SavedPCRegistry: Codable, Equatable {
         let earlier = earlierPairings(of: peer)
         guard pcs.count < Self.limit || !earlier.isEmpty else { return false }
         let pc = SavedPC(pairingID: peer.stableID, fingerprint: peer.fingerprint, computerName: computerName,
-                         alias: earlier.first?.alias, host: peer.host, resumable: peer.resumable,
-                         inboxVersion: peer.inboxVersion, uploadGrant: nil, lastVerified: date)
+                         alias: earlier.first?.alias, host: peer.host,
+                         otherHosts: Self.otherHosts(than: peer.host, from: earlier.flatMap(\.addresses)),
+                         resumable: peer.resumable, inboxVersion: peer.inboxVersion, uploadGrant: nil,
+                         lastVerified: date)
         guard let place = pcs.firstIndex(where: { $0.id == earlier.first?.id }) else {
             pcs.append(pc)
             return true

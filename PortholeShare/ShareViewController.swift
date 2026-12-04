@@ -1220,7 +1220,8 @@ private final class ShareTransfer {
     private func connect(to peer: TrustedPeer, version: Int) {
         batch = files.indices.filter { !acknowledged.contains($0) }
         if batch.isEmpty { sent(sessionClosed: true); return }
-        let search = SavedPCConnection(peer: peer, port: 47733, queue: queue)
+        let search = SavedPCConnection(peer: peer, port: 47733, queue: queue,
+                                       otherHosts: SavedPCConnection.otherHosts(for: peer))
         savedPCSearch = search
         updateStatus("Finding \(peer.name) on Wi-Fi…")
         search.start { [weak self] result in

@@ -26,7 +26,9 @@ enum SavedPCLAN {
 import Darwin
 import Network
 
-/// Uses the stored address first. Recovery accepts only the certificate from the original QR or manual pairing.
+/// Tries the stored address and the PC's other verified addresses (another network,
+/// such as Tailscale) together; the first to answer with the pinned certificate wins.
+/// Recovery accepts only the certificate from the original QR or manual pairing.
 final class SavedPCConnection {
     enum Failure: Error { case unavailable, localNetworkDenied }
     typealias Destination = (peer: TrustedPeer, link: NWConnection)
@@ -35,22 +37,31 @@ final class SavedPCConnection {
     private let port: NWEndpoint.Port
     private let queue: DispatchQueue
     private let recoverAddress: Bool
+    private let otherHosts: [String]
     private var attempts: [UUID: NWConnection] = [:]
     private var addresses: ArraySlice<String> = []
     private var timeout: DispatchWorkItem?
     private var completion: ((Result<Destination, Failure>) -> Void)?
     private var lookingNearby = false
 
-    init(peer: TrustedPeer, port: NWEndpoint.Port, queue: DispatchQueue, recoverAddress: Bool = true) {
+    init(peer: TrustedPeer, port: NWEndpoint.Port, queue: DispatchQueue, recoverAddress: Bool = true,
+         otherHosts: [String] = []) {
         self.peer = peer
         self.port = port
         self.queue = queue
         self.recoverAddress = recoverAddress
+        self.otherHosts = otherHosts
+    }
+
+    /// The saved PC's other verified addresses, from Saved PCs.
+    static func otherHosts(for peer: TrustedPeer) -> [String] {
+        Array(SavedPCStore.shared()?.read()?.pc(matching: peer)?.addresses.dropFirst() ?? [])
     }
 
     func start(_ completion: @escaping (Result<Destination, Failure>) -> Void) {
         self.completion = completion
-        attempt([peer.host], within: .seconds(3))
+        var seen: Set<String> = []
+        attempt(([peer.host] + otherHosts).filter { seen.insert($0).inserted }, within: .seconds(3))
     }
 
     func cancel() {

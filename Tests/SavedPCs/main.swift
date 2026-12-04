@@ -38,6 +38,20 @@ require(registry.remember(moved) && registry.pcs.count == 2, "Reconnecting doesn
 require(registry.pc(homeID)?.host == "192.168.1.77" && registry.pc(homeID)?.name == "Home" &&
         registry.pc(homeID)?.inboxVersion == 4, "The new verified address and capability are saved")
 
+// One PC on two networks (Wi-Fi and Tailscale): both addresses are kept, the last one first.
+require(registry.remember(home.reached(at: "100.101.102.103")) &&
+        registry.pc(homeID)?.addresses == ["100.101.102.103", "192.168.1.77", "192.168.1.20"],
+        "Another network's address joins the PC's addresses")
+require(registry.remember(home.reached(at: "192.168.1.77")) &&
+        registry.pc(homeID)?.addresses == ["192.168.1.77", "100.101.102.103", "192.168.1.20"],
+        "Back on Wi-Fi, its address comes first again without repeats")
+for last in 1...6 { _ = registry.remember(home.reached(at: "10.9.9.\(last)")) }
+require(registry.pc(homeID)?.addresses.count == 1 + SavedPCRegistry.otherHostLimit &&
+        registry.pc(homeID)?.addresses.first == "10.9.9.6", "Only the most recent addresses are kept")
+_ = registry.remember(home.reached(at: "192.168.1.77"))
+_ = registry.remember(home.reached(at: "100.101.102.103"))
+_ = registry.remember(moved)
+
 // A different certificate at the same pairing ID is a different PC.
 let replaced = TrustedPeer(host: home.host, name: home.name, fingerprint: pinB, id: UUID(), pairingID: home.stableID)
 require(registry.pc(matching: replaced) == nil, "A changed certificate never matches a saved PC")
@@ -73,6 +87,7 @@ require(again.pcs.first?.id == repaired.credentialProfile && repairedPC?.name ==
         repairedPC?.host == "192.168.1.30" && repairedPC?.uploadGrant == nil,
         "It keeps the place and the person's name, not the old grant")
 require(again.selected == repaired.credentialProfile && again.pc(workID) != nil, "The selection follows; other PCs stay")
+require(repairedPC?.addresses == ["192.168.1.30", "192.168.1.20"], "Paired again elsewhere, the earlier address stays")
 
 // The list has a limit; an existing PC can always reconnect.
 var full = SavedPCRegistry()
