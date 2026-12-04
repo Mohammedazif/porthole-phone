@@ -57,6 +57,23 @@ require(registry.forget(workID)?.id == workID && registry.selected == nil && reg
         "Forgetting the selected PC leaves none selected")
 require(registry.pc(homeID)?.uploadGrant == grant, "Other PCs keep their grants")
 
+// Pairing with a saved PC again (it forgot this iPhone): one entry, the new pairing.
+var again = SavedPCRegistry()
+_ = again.remember(home)
+_ = again.remember(work)
+_ = again.rename(homeID, to: "Home")
+_ = again.setUploadGrant(grant, for: home)
+_ = again.select(homeID)
+let repaired = TrustedPeer(host: "192.168.1.30", name: "HOME-PC", fingerprint: pinA, id: UUID(), pairingID: UUID())
+require(again.earlierPairings(of: repaired).map(\.id) == [homeID] && again.earlierPairings(of: home).isEmpty,
+        "The PC's certificate finds its earlier pairing")
+require(again.remember(repaired) && again.pcs.count == 2 && again.pc(homeID) == nil, "The new pairing replaces the earlier one")
+let repairedPC = again.pc(matching: repaired)
+require(again.pcs.first?.id == repaired.credentialProfile && repairedPC?.name == "Home" &&
+        repairedPC?.host == "192.168.1.30" && repairedPC?.uploadGrant == nil,
+        "It keeps the place and the person's name, not the old grant")
+require(again.selected == repaired.credentialProfile && again.pc(workID) != nil, "The selection follows; other PCs stay")
+
 // The list has a limit; an existing PC can always reconnect.
 var full = SavedPCRegistry()
 for index in 0..<SavedPCRegistry.limit {
@@ -69,6 +86,9 @@ let known = TrustedPeer(host: "10.0.0.99", name: "PC 0", fingerprint: full.pcs[0
 let refused = full.remember(work)
 let accepted = full.remember(known)
 require(!refused && accepted && full.pcs[0].host == "10.0.0.99", "A full list refuses a new PC, not a known one")
+let paired = TrustedPeer(host: "10.0.0.98", name: "PC 1", fingerprint: full.pcs[1].fingerprint, id: UUID(), pairingID: UUID())
+require(full.remember(paired) && full.pcs.count == SavedPCRegistry.limit && full.pcs[1].matches(paired),
+        "A full list takes a saved PC paired again")
 
 // Migration from the single saved PC of earlier versions.
 let legacy = home.newSession(host: "192.168.1.20")

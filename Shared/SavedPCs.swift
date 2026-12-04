@@ -73,8 +73,16 @@ struct SavedPCRegistry: Codable, Equatable {
         return same.count > 1 ? "\(pc.name) (\(pc.host))" : pc.name
     }
 
+    /// Earlier pairings with the PC this peer is: same certificate, another
+    /// pairing ID. Pairing with a PC again (after it forgot this iPhone, or by
+    /// scanning its code again) leaves its earlier pairing unusable.
+    func earlierPairings(of peer: TrustedPeer) -> [SavedPC] {
+        pcs.filter { $0.fingerprint == peer.fingerprint && $0.pairingID != peer.stableID }
+    }
+
     /// A verified connection: saves the PC, or brings its name, address and
-    /// capabilities up to date. False only when it is new and the list is full.
+    /// capabilities up to date. A new pairing with a saved PC takes the earlier
+    /// one's place, name and selection. False only when it is new and the list is full.
     @discardableResult
     mutating func remember(_ peer: TrustedPeer, verifiedAt date: Date = Date()) -> Bool {
         let computerName = TrustedPeer.computerName(peer.name) ?? peer.name
@@ -86,10 +94,20 @@ struct SavedPCRegistry: Codable, Equatable {
             pcs[index].lastVerified = date
             return true
         }
-        guard pcs.count < Self.limit, TrustedPeer.normalizeFingerprint(peer.fingerprint) != nil else { return false }
-        pcs.append(SavedPC(pairingID: peer.stableID, fingerprint: peer.fingerprint, computerName: computerName,
-                           alias: nil, host: peer.host, resumable: peer.resumable, inboxVersion: peer.inboxVersion,
-                           uploadGrant: nil, lastVerified: date))
+        guard TrustedPeer.normalizeFingerprint(peer.fingerprint) != nil else { return false }
+        let earlier = earlierPairings(of: peer)
+        guard pcs.count < Self.limit || !earlier.isEmpty else { return false }
+        let pc = SavedPC(pairingID: peer.stableID, fingerprint: peer.fingerprint, computerName: computerName,
+                         alias: earlier.first?.alias, host: peer.host, resumable: peer.resumable,
+                         inboxVersion: peer.inboxVersion, uploadGrant: nil, lastVerified: date)
+        guard let place = pcs.firstIndex(where: { $0.id == earlier.first?.id }) else {
+            pcs.append(pc)
+            return true
+        }
+        pcs[place] = pc
+        let replaced = Set(earlier.map(\.id))
+        pcs.removeAll { replaced.contains($0.id) }
+        if let selected, replaced.contains(selected) { self.selected = pc.id }
         return true
     }
 

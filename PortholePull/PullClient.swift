@@ -2063,7 +2063,9 @@ final class PullClient: ObservableObject {
         verified.channelTicket = String(fields[1])
         transportPeer = verified
         greeted = true
-        send("RESUME?\n")
+        // The tag goes first, so a new pairing (PAIR follows RESUME 2) can replace
+        // this iPhone's earlier one on the PC.
+        send(DeviceTag.line(for: verified) + "RESUME?\n")
         // Lines for the PC's log: what happened on this iPhone.
         DiagnosticLog.setSink { [weak self] line in
             self?.queue.async {
@@ -2106,9 +2108,18 @@ final class PullClient: ObservableObject {
                 PendingPairing.clear(for: previous)
             }
             var saved = false
+            let earlier = self.savedPCRegistry.earlierPairings(of: peer).map(\.peer)
             self.changeSavedPCs { registry in
                 saved = registry.remember(peer)
                 if saved { _ = registry.select(peer.credentialProfile) }
+            }
+            // Paired with a saved PC again: the new pairing took the earlier one's
+            // place in Saved PCs, so its credential and queued files go.
+            for old in earlier where saved && self.savedPCRegistry.pc(matching: old) == nil {
+                self.fileQueue.async { Self.discardPendingSends(for: old) }
+                PairingCredential.remove(old.credentialProfile)
+                PendingPairing.clear(for: old)
+                ShareRecipientSuggestions.forget(old)
             }
             self.reconnectAttempt = 0
             self.requestedPeer = peer
