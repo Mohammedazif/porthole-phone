@@ -1869,7 +1869,7 @@ struct ContentView: View {
                         .font(.system(.footnote, design: .monospaced))
                         .lineLimit(2...4)
                 } footer: {
-                    Text("Use the code and fingerprint shown on your PC.")
+                    Text("On your PC, click Connect manually to see the address, code and certificate fingerprint.")
                 }
                 if let manualError {
                     Section { Text(manualError).foregroundStyle(.red) }
