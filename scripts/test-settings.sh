@@ -15,6 +15,12 @@ swiftc -swift-version 5 \
 "$test_dir/clipboard-sync-tests"
 
 swiftc -swift-version 5 \
+    "$task_root/PortholePull/CompanionSwitch.swift" \
+    "$task_root/Tests/CompanionSwitch/main.swift" \
+    -o "$test_dir/companion-switch-tests"
+"$test_dir/companion-switch-tests"
+
+swiftc -swift-version 5 \
     "$task_root/PortholePull/InputControlPreference.swift" \
     "$task_root/PortholePull/InputVerification.swift" \
     "$task_root/Tests/InputControls/main.swift" \

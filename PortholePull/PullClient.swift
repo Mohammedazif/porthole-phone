@@ -331,6 +331,11 @@ final class PullClient: ObservableObject {
     private let historyQueue = DispatchQueue(label: "porthole.history", qos: .utility)
     private var requestedPeer: TrustedPeer?
     private var disconnectedByPC = false
+    /// The PC is using another saved iPhone: no reconnecting on its own until
+    /// the person opens Porthole or connects.
+    private var waitingForOtherIPhone = false
+    /// On `queue`: this connection asks to become the PC's active iPhone.
+    private var claimsWhenOther = false
     private var connecting = false
     @Published private(set) var fileSendPeer: TrustedPeer?
     @Published private(set) var broadcastStatus: TrustedBroadcastStatus?
@@ -1460,7 +1465,7 @@ final class PullClient: ObservableObject {
     }
 
     private func updateBackgroundConnection() {
-        if !foreground, !disconnectedByPC, let requestedPeer,
+        if !foreground, !disconnectedByPC, !waitingForOtherIPhone, let requestedPeer,
            savedPeer()?.samePairing(as: requestedPeer) == true,
            PairingCredential.load(requestedPeer.credentialProfile) != nil {
             if backgroundAudio == nil { backgroundAudio = CompanionBackgroundAudio() }
@@ -1652,6 +1657,8 @@ final class PullClient: ObservableObject {
             return
         }
         disconnectedByPC = false
+        waitingForOtherIPhone = false
+        let claims = CompanionSwitch.claims(userOpened: foreground)
         let pending = PendingPairing.load().flatMap { $0.peer.samePairing(as: requestedPeer) ? $0 : nil }
         let pendingKey = pending?.key ?? PairingCredential.load("pending/" + profile)
         let credentials: [String]
@@ -1682,6 +1689,7 @@ final class PullClient: ObservableObject {
         status = "Verifying the identity of \(peer.name)…"
         queue.async {
             self.resetTransport()
+            self.claimsWhenOther = claims
             self.enrolling = token.utf8.count == 8
             self.pairingKey = token.utf8.count == 32 ? token : pendingKey ?? PairingCredential.getOrCreate("pending/" + profile)
             guard self.pairingKey != nil else {
@@ -1743,7 +1751,7 @@ final class PullClient: ObservableObject {
         return upgraded
     }
 
-    private func armHandshakeTimeout(for link: NWConnection, peer: TrustedPeer) {
+    private func armHandshakeTimeout(for link: NWConnection, peer: TrustedPeer, seconds: Int? = nil) {
         handshakeTimer?.cancel()
         let waiting = waitingForLocalNetwork
         let timeout = DispatchWorkItem { [weak self, weak link] in
@@ -1754,7 +1762,28 @@ final class PullClient: ObservableObject {
             self.disconnect(peer, message: message, retry: !waiting)
         }
         handshakeTimer = timeout
-        queue.asyncAfter(deadline: .now() + .seconds(waiting ? 60 : 12), execute: timeout)
+        queue.asyncAfter(deadline: .now() + .seconds(seconds ?? (waiting ? 60 : 12)), execute: timeout)
+    }
+
+    /// The PC is using another saved iPhone. This one keeps its pairing, so Share
+    /// still sends files, and stops reconnecting on its own until the person
+    /// opens Porthole or connects.
+    private func waitForOtherIPhone(_ peer: TrustedPeer, reply: CompanionSwitch) {
+        resetTransport()
+        DiagnosticLog.note("connection: the PC is using another iPhone (\(reply))")
+        DispatchQueue.main.async {
+            guard self.requestedPeer?.id == peer.id else { return }
+            self.waitingForOtherIPhone = reply.waitsForPerson
+            self.backgroundAudio?.setRequested(false)
+            self.reconnectWork?.cancel()
+            self.reconnectWork = nil
+            self.setDisconnected()
+            self.connecting = false
+            if let shared = TrustedPeerStore.load(), shared.samePairing(as: peer) {
+                TrustedPeerStore.save(shared.remembered)
+            }
+            self.status = reply.status(pcName: peer.name)
+        }
     }
 
     private func noteLink(_ state: NWConnection.State, token: String, peer: TrustedPeer) {
@@ -1889,6 +1918,26 @@ final class PullClient: ObservableObject {
             buffer.removeSubrange(...newline)
             finishFrameTimer()
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !greeted, let reply = CompanionSwitch(line: text, greeted: false) {
+                if reply == .otherIPhone, claimsWhenOther {
+                    claimsWhenOther = false
+                    send(CompanionSwitch.claimLine)
+                } else if reply == .waitingForApproval, let link = connection {
+                    armHandshakeTimeout(for: link, peer: peer, seconds: CompanionSwitch.approvalSeconds)
+                    DispatchQueue.main.async {
+                        guard self.requestedPeer?.id == peer.id, self.connecting else { return }
+                        self.status = reply.status(pcName: peer.name)
+                    }
+                } else {
+                    waitForOtherIPhone(peer, reply: reply)
+                    return
+                }
+                continue
+            }
+            if greeted, CompanionSwitch(line: text, greeted: true) == .switched {
+                waitForOtherIPhone(transportPeer ?? peer, reply: .switched)
+                return
+            }
             if !greeted {
                 if rejectPairing(text, peer: peer) { return }
                 if text == "DISCONNECTED" {
@@ -3218,7 +3267,7 @@ final class PullClient: ObservableObject {
     }
 
     private func scheduleReconnect() {
-        guard (foreground || backgroundAudio?.requested == true), !disconnectedByPC,
+        guard (foreground || backgroundAudio?.requested == true), !disconnectedByPC, !waitingForOtherIPhone,
               let peer = requestedPeer else { return }
         reconnectWork?.cancel()
         if reconnectAttempt >= 4, PendingPairing.load()?.peer.samePairing(as: peer) == true {
@@ -3236,7 +3285,7 @@ final class PullClient: ObservableObject {
             guard let self, self.requestedPeer?.id == peer.id else { return }
             self.reconnectWork = nil
             guard (self.foreground || self.backgroundAudio?.requested == true), !self.disconnectedByPC,
-                  !self.linked, !self.connecting else { return }
+                  !self.waitingForOtherIPhone, !self.linked, !self.connecting else { return }
             self.connectCurrentPeer()
         }
         reconnectWork = work
