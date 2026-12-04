@@ -7,6 +7,8 @@ struct ShareReceipt: Codable, Equatable {
     var name: String
     var bytes: Int64
     var pairingID: UUID? = nil
+    /// The PC's certificate fingerprint; nil in receipts from earlier builds.
+    var pc: String? = nil
 }
 
 /// One atomic file per acknowledged share lets multiple extension invocations

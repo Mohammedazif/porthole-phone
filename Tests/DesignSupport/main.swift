@@ -190,6 +190,26 @@ func testLegacyAndClipboardHistory() throws {
     restarted.completeIncomingImport(incoming.id)
 }
 
+func testActivityByPC() throws {
+    let home = String(repeating: "ab", count: 32)
+    let work = String(repeating: "cd", count: 32)
+    let tagged = ActivityRecord(title: "a.jpg", detail: "Received from Desk", isFile: true, incoming: true, pc: home)
+    require(tagged.involves(fingerprint: home.uppercased(), names: []), "a tagged entry must match its own PC")
+    require(!tagged.involves(fingerprint: work, names: ["Desk"]), "a tagged entry must not match another PC by name")
+    let restored = try JSONDecoder().decode(ActivityRecord.self, from: JSONEncoder().encode(tagged))
+    require(restored.pc == home, "the PC of an entry must survive relaunch")
+
+    // Earlier builds saved no PC: their detail names it.
+    let legacy = try JSONDecoder().decode(ActivityRecord.self, from: Data("""
+        {"id":"\(UUID().uuidString)","date":0,"title":"b.pdf","detail":"Sent to Desk","isFile":true,"incoming":false}
+        """.utf8))
+    require(legacy.pc == nil, "earlier entries have no PC")
+    require(legacy.involves(fingerprint: work, names: ["Office", "Desk"]), "an earlier entry must match by the PC's name")
+    require(!legacy.involves(fingerprint: work, names: ["Office", ""]), "an earlier entry must not match another name")
+    let original = ActivityRecord(title: "c.mov", detail: "Original saved on Desk", isFile: true, incoming: false)
+    require(original.involves(fingerprint: work, names: ["Desk"]), "a saved original must match by the PC's name")
+}
+
 func testProtocolNames() {
     require(TransferFileName.make("Q3 report.pdf", index: 0) == "Q3_report.pdf", "spaces must not break the wire protocol")
     for input in ["../../../outside.pdf", ".", "", "hello\nPUSH 9 injected", "Ünicode.heic", String(repeating: "a", count: 300) + ".pdf"] {
@@ -291,5 +311,6 @@ try testLegacyAndClipboardHistory()
 testProtocolNames()
 try testTransferStaging()
 try testShareReceipts()
+try testActivityByPC()
 try testZIPContents()
-print("Design support tests passed: history retention, file identity and rollback, bounded staging, protocol names and Share receipts.")
+print("Design support tests passed: history retention, Activity by PC, file identity and rollback, bounded staging, protocol names and Share receipts.")

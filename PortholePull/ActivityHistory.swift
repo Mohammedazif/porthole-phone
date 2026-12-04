@@ -14,6 +14,9 @@ struct ActivityRecord: Identifiable, Codable, Equatable {
     var clipboardImage: String? = nil
     var bytes: Int64? = nil
     var isUnread: Bool? = nil
+    /// The PC's certificate fingerprint. Activity saved by earlier builds has
+    /// none, and is matched by the PC name in its detail instead.
+    var pc: String? = nil
 
     var isReceivedFile: Bool { isFile && incoming }
     var isUnreadReceivedFile: Bool { isReceivedFile && isUnread == true }
@@ -27,6 +30,16 @@ struct ActivityRecord: Identifiable, Codable, Equatable {
     var receivedFileForDeletion: ReceivedFileReference? {
         guard isReceivedFile, let file = fileReference, file.identity != nil else { return nil }
         return file
+    }
+
+    /// Whether this happened with the PC that has this fingerprint and goes by
+    /// one of these names.
+    func involves(fingerprint: String, names: [String]) -> Bool {
+        if let pc { return pc.lowercased() == fingerprint.lowercased() }
+        return names.contains { name in
+            !name.isEmpty && (detail == "Received from \(name)" || detail == "Sent to \(name)"
+                              || detail == "Original saved on \(name)")
+        }
     }
 }
 

@@ -1029,7 +1029,8 @@ final class PullClient: ObservableObject {
                     var merged = self.historyRecords
                     for receipt in receipts where !existing.contains(receipt.id) {
                         merged.append(ActivityItem(id: receipt.id, date: receipt.date, title: receipt.name,
-                                                   detail: "Sent to \(receipt.peerName)", isFile: true, incoming: false, bytes: receipt.bytes))
+                                                   detail: "Sent to \(receipt.peerName)", isFile: true, incoming: false, bytes: receipt.bytes,
+                                                   pc: receipt.pc))
                     }
                     merged.sort { $0.date > $1.date }
                     self.historyRecords = try self.historyStore.save(merged)
@@ -1372,13 +1373,14 @@ final class PullClient: ObservableObject {
     /// Callable from any queue; the list lives on the main thread.
     private func note(_ title: String, _ detail: String, file: Bool, incoming: Bool, id: UUID = UUID(),
                       path: String? = nil, receivedFile: ReceivedFileReference? = nil,
-                      clipboardText: String? = nil, clipboardImage: Data? = nil, bytes: Int64? = nil) {
+                      clipboardText: String? = nil, clipboardImage: Data? = nil, bytes: Int64? = nil, pc: String? = nil) {
         DispatchQueue.main.async {
             let shown = detail.replacingOccurrences(of: "the PC", with: self.computerName)
             self.historyQueue.async {
                 guard file || self.historyAllowsClipboard else { return }
                 let record = ActivityItem(id: id, title: title, detail: shown, isFile: file, incoming: incoming,
-                                          path: path, receivedFile: receivedFile, clipboardText: clipboardText, bytes: bytes)
+                                          path: path, receivedFile: receivedFile, clipboardText: clipboardText, bytes: bytes,
+                                          pc: pc)
                 if self.historyLoaded {
                     do {
                         if let clipboardImage {
@@ -2176,7 +2178,7 @@ final class PullClient: ObservableObject {
             return
         }
         if line == "ADDRESSES" || line.hasPrefix("ADDRESSES ") {
-            // The PC's other addresses (Tailscale): this PC is found there later too.
+            // The PC's other addresses (a VPN's too): this PC is found there later.
             let reported = line.split(separator: " ").dropFirst().map(String.init)
             DispatchQueue.main.async {
                 guard self.fileSendPeer?.id == peer.id else { return }
@@ -2695,7 +2697,7 @@ final class PullClient: ObservableObject {
         if saved == true {
             ActivityThumbs.rememberSource(receipt.source, for: receipt.id)
             note(receipt.name, "Original saved on \(peer.name)", file: true, incoming: false,
-                 id: receipt.id, bytes: receipt.bytes)
+                 id: receipt.id, bytes: receipt.bytes, pc: peer.fingerprint)
             Task { _ = await ActivityThumbs.sentThumbnail(for: receipt.id) }
         }
         DispatchQueue.main.async {
@@ -2900,7 +2902,7 @@ final class PullClient: ObservableObject {
                    let recovered = self.fileStorage.recover(intent, validates: { (try? Self.digest(of: $0)) == transfer.digest }) {
                     if cancellation.cancelled { throw CancellationError() }
                     saved = recovered
-                    receipt = try self.incomingStore.record(recovered.reference, from: peer.name, at: stage.receipt)
+                    receipt = try self.incomingStore.record(recovered.reference, from: peer.name, pc: peer.fingerprint, at: stage.receipt)
                     try? FileManager.default.removeItem(at: stage.data)
                 } else {
                     let actual = try streamed ?? Self.digest(of: stage.data)
@@ -2916,7 +2918,7 @@ final class PullClient: ObservableObject {
                         try self.incomingStore.plan(intent, at: stage)
                     }) { file in
                         if cancellation.cancelled { throw CancellationError() }
-                        committed = try self.incomingStore.record(file, from: peer.name, at: stage.receipt)
+                        committed = try self.incomingStore.record(file, from: peer.name, pc: peer.fingerprint, at: stage.receipt)
                     }
                     guard let committed else { throw CocoaError(.fileWriteUnknown) }
                     receipt = committed
@@ -3074,7 +3076,8 @@ final class PullClient: ObservableObject {
                 let file = receipt.reference
                 let record = ActivityItem(id: file.id, date: receipt.date, title: file.name,
                                           detail: "Received from \(receipt.device)", isFile: true, incoming: true,
-                                          path: file.name, receivedFile: file, bytes: file.bytes, isUnread: true)
+                                          path: file.name, receivedFile: file, bytes: file.bytes, isUnread: true,
+                                          pc: receipt.pc)
                 let alreadyImported = historyRecords.contains { $0.id == file.id }
                 historyRecords = try historyStore.importReceived(record, into: historyRecords)
                 publishHistory(notifyReceived: !alreadyImported && historyRecords.contains { $0.id == file.id })
@@ -3213,7 +3216,7 @@ final class PullClient: ObservableObject {
                     let title = kind == "P" ? "Image" : Self.preview(String(data: data, encoding: .utf8) ?? "Text")
                     self.note(title, "Sent to the PC", file: false, incoming: false,
                               clipboardText: kind == "T" ? String(data: data, encoding: .utf8) : nil,
-                              clipboardImage: kind == "P" ? data : nil)
+                              clipboardImage: kind == "P" ? data : nil, pc: peer.fingerprint)
                 }
             })
         }
@@ -3229,7 +3232,8 @@ final class PullClient: ObservableObject {
                 guard self.foreground, self.fileSendPeer?.id == peer.id, self.clipboardPreference.allows(generation) else { return }
                 self.writeLocalClipboard(type: .utf8PlainText, value: text)
                 self.clipStatus = "Clipboard received from \(peer.name)."
-                self.note(Self.preview(text), "Received from \(peer.name)", file: false, incoming: true, clipboardText: text)
+                self.note(Self.preview(text), "Received from \(peer.name)", file: false, incoming: true, clipboardText: text,
+                          pc: peer.fingerprint)
             }
         } else if kind == "P", !decodingRemoteClipboard {
             decodingRemoteClipboard = true
@@ -3241,7 +3245,8 @@ final class PullClient: ObservableObject {
                           self.clipboardPreference.allows(generation), let png else { return }
                     self.writeLocalClipboard(type: .png, value: png)
                     self.clipStatus = "Image received from \(peer.name)."
-                    self.note("Image", "Received from \(peer.name)", file: false, incoming: true, clipboardImage: png)
+                    self.note("Image", "Received from \(peer.name)", file: false, incoming: true, clipboardImage: png,
+                              pc: peer.fingerprint)
                 }
             }
         }

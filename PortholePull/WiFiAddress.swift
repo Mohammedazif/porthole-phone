@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The iPhone answers for its name (Settings › General › About › Name) only on
-/// its Wi-Fi network. Connected over Tailscale, the PC sees another address, so
+/// its Wi-Fi network. Connected over a VPN, the PC sees another address, so
 /// the iPhone tells it the Wi-Fi one to ask at.
 enum WiFiAddress {
     /// "WIFI <address>\n", or "" without a Wi-Fi IPv4 address.

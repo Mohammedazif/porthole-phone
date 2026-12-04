@@ -14,7 +14,7 @@ struct SavedPC: Codable, Equatable, Identifiable {
     /// a new one is saved after the pinned certificate matches there.
     var host: String
     /// Other addresses the PC was verified at, most recent first: the same PC
-    /// on another network, such as Tailscale. Tried together with `host`.
+    /// on another network, such as a VPN. Tried together with `host`.
     var otherHosts: [String]?
     var resumable: Bool
     var inboxVersion: Int?
@@ -154,9 +154,9 @@ struct SavedPCRegistry: Codable, Equatable {
         return removed
     }
 
-    /// The addresses the PC reports for itself (ADDRESSES), such as its Tailscale
+    /// The addresses the PC reports for itself (ADDRESSES), such as its VPN
     /// address: tried with the verified ones, so one QR scan on Wi-Fi also finds
-    /// the PC over Tailscale. Every connection still checks the pinned certificate.
+    /// the PC over a VPN. Every connection still checks the pinned certificate.
     /// False when nothing changed.
     @discardableResult
     mutating func learnAddresses(_ reported: [String], for peer: TrustedPeer) -> Bool {

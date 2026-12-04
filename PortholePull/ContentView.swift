@@ -77,6 +77,8 @@ struct ContentView: View {
     @State private var broadcastStopRequestedAt: Date?
     @State private var confirmingStopBroadcast = false
     @State private var activityFilter = 0
+    /// The fingerprint of the PC Activity shows; nil shows every PC.
+    @State private var activityPC: String?
     @State private var visibleReceivedRows = Set<UUID>()
     @State private var selectingHistory = false
     @State private var selectedHistory = Set<UUID>()
@@ -533,6 +535,7 @@ struct ContentView: View {
             selectingHistory = false
             selectedHistory.removeAll()
             activityFilter = destination == .received ? 0 : 2
+            activityPC = nil
             selectedTab = 1
         case .connect:
             selectedTab = 0
@@ -1270,7 +1273,11 @@ struct ContentView: View {
     }
 
     private var filteredHistory: [PullClient.ActivityItem] {
-        client.history.filter { item in
+        let pc = activityFilterPC
+        return client.history.filter { item in
+            if let pc, !item.involves(fingerprint: pc.fingerprint, names: [pc.computerName, pc.alias ?? ""]) {
+                return false
+            }
             switch activityFilter {
             case 0: return item.isFile && item.incoming
             case 1: return item.isFile && !item.incoming
@@ -1279,8 +1286,44 @@ struct ContentView: View {
         }
     }
 
+    /// The PCs Activity can be filtered by: each saved PC once, and only when
+    /// there are two or more.
+    private var activityPCs: [SavedPC] {
+        var seen = Set<String>()
+        let pcs = client.savedPCs.filter { seen.insert($0.fingerprint.lowercased()).inserted }
+        return pcs.count > 1 ? pcs : []
+    }
+
+    private var activityFilterPC: SavedPC? {
+        guard let activityPC else { return nil }
+        return activityPCs.first { $0.fingerprint.lowercased() == activityPC }
+    }
+
+    private var activityPCMenu: some View {
+        Menu {
+            Picker("Filter by PC", selection: $activityPC) {
+                Text("All PCs").tag(String?.none)
+                ForEach(activityPCs) { pc in
+                    Text(pc.name).tag(String?.some(pc.fingerprint.lowercased()))
+                }
+            }
+        } label: {
+            Image(systemName: activityFilterPC == nil ? "line.3.horizontal.decrease"
+                                                      : "line.3.horizontal.decrease.circle.fill")
+        }
+        .accessibilityLabel("Filter by PC")
+        .accessibilityValue(activityFilterPC?.name ?? "All PCs")
+    }
+
     private var emptyHistoryMessage: String {
-        switch activityFilter {
+        if let pc = activityFilterPC {
+            switch activityFilter {
+            case 0: return "No received files from \(pc.name)."
+            case 1: return "No sent files to \(pc.name)."
+            default: return client.clipboardHistoryEnabled ? "No clipboard activity with \(pc.name)." : "Clipboard history is off."
+            }
+        }
+        return switch activityFilter {
         case 0: "No received files yet."
         case 1: "No sent files yet."
         default: client.clipboardHistoryEnabled ? "No clipboard activity yet." : "Clipboard history is off."
@@ -1424,6 +1467,13 @@ struct ContentView: View {
                             }
                             .accessibilityLabel(item.isReceivedFile ? "Remove file" : "Remove from Activity")
                             .tint(.red)
+                            if item.isReceivedFile, let reference = item.fileReference {
+                                Button { openReceived(reference, action: .share) } label: {
+                                    Image(systemName: "square.and.arrow.up")
+                                }
+                                .accessibilityLabel("Share")
+                                .tint(PortholeColors.enabledSwitch)
+                            }
                         }
                     }
             }
@@ -1461,7 +1511,9 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .background(phoneBackground)
         .navigationTitle("Activity")
+        .modifier(NavigationSubtitle(text: activityFilterPC?.name))
         .onChange(of: activityFilter) { _, _ in selectedHistory.removeAll(); selectingHistory = false }
+        .onChange(of: activityPC) { _, _ in selectedHistory.removeAll(); selectingHistory = false }
         .onChange(of: client.clipboardHistoryEnabled) { _, enabled in
             if !enabled, activityFilter == 2 {
                 selectedHistory.removeAll()
@@ -1469,6 +1521,9 @@ struct ContentView: View {
             }
         }
         .toolbar {
+            if !activityPCs.isEmpty {
+                ToolbarItem(placement: .topBarLeading) { activityPCMenu }
+            }
             if !items.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(selectingHistory ? "Cancel" : "Select") {
@@ -2661,5 +2716,19 @@ private struct ActivityFileThumb: View {
         var loaded = await ActivityThumbs.image(for: id)
         if loaded == nil { loaded = await fallback() }
         if visible, !Task.isCancelled { image = loaded }
+    }
+}
+
+/// The line under a navigation title, on iOS 26 and later; nil shows none.
+private struct NavigationSubtitle: ViewModifier {
+    let text: String?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            if let text { content.navigationSubtitle(text) } else { content }
+        } else {
+            content
+        }
     }
 }

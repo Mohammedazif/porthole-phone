@@ -38,7 +38,7 @@ require(registry.remember(moved) && registry.pcs.count == 2, "Reconnecting doesn
 require(registry.pc(homeID)?.host == "192.168.1.77" && registry.pc(homeID)?.name == "Home" &&
         registry.pc(homeID)?.inboxVersion == 4, "The new verified address and capability are saved")
 
-// One PC on two networks (Wi-Fi and Tailscale): both addresses are kept, the last one first.
+// One PC on two networks (Wi-Fi and a VPN): both addresses are kept, the last one first.
 require(registry.remember(home.reached(at: "100.101.102.103")) &&
         registry.pc(homeID)?.addresses == ["100.101.102.103", "192.168.1.77", "192.168.1.20"],
         "Another network's address joins the PC's addresses")
@@ -52,7 +52,7 @@ _ = registry.remember(home.reached(at: "192.168.1.77"))
 _ = registry.remember(home.reached(at: "100.101.102.103"))
 _ = registry.remember(moved)
 
-// The PC reports its own addresses (Tailscale too): saved after the verified one.
+// The PC reports its own addresses (a VPN's too): saved after the verified one.
 var reported = SavedPCRegistry()
 _ = reported.remember(home)
 require(reported.learnAddresses(["192.168.1.20", "100.70.1.2", "127.0.0.1", "169.254.3.4", "bogus", "1.2.3"], for: home) &&

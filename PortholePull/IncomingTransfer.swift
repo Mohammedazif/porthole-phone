@@ -45,6 +45,8 @@ struct IncomingTransferStore {
         let reference: ReceivedFileReference
         let device: String
         let date: Date
+        /// The PC's certificate fingerprint; nil in receipts from earlier builds.
+        var pc: String? = nil
     }
 
     enum State {
@@ -232,8 +234,8 @@ struct IncomingTransferStore {
         try JSONEncoder().encode(intent).write(to: url, options: protectedWrite)
     }
 
-    func record(_ file: ReceivedFileReference, from device: String, at url: URL) throws -> Receipt {
-        let receipt = Receipt(reference: file, device: device, date: Date())
+    func record(_ file: ReceivedFileReference, from device: String, pc: String? = nil, at url: URL) throws -> Receipt {
+        let receipt = Receipt(reference: file, device: device, date: Date(), pc: pc)
         try JSONEncoder().encode(receipt).write(to: url, options: protectedWrite)
         return receipt
     }

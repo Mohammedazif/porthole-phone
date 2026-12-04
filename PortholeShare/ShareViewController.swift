@@ -1404,7 +1404,8 @@ private final class ShareTransfer {
         do {
             try journal.record(ShareReceipt(id: item.id, date: Date(), peerName: manifest.destination.name,
                                             name: item.name, bytes: item.bytes,
-                                            pairingID: manifest.destination.stableID))
+                                            pairingID: manifest.destination.stableID,
+                                            pc: manifest.destination.fingerprint))
             ActivityThumbs.rememberSource(item.source, for: item.id)
             manifest.files[index].sent = true
             try batch.save(manifest)

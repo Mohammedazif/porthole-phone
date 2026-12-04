@@ -595,7 +595,8 @@ final class OutboundFileSender: ObservableObject {
         do {
             try journalBatch.record(ShareReceipt(id: file.id, date: Date(), peerName: manifest.destination.name,
                                             name: file.name, bytes: file.bytes,
-                                            pairingID: manifest.destination.stableID))
+                                            pairingID: manifest.destination.stableID,
+                                            pc: manifest.destination.fingerprint))
             let source = file.source.isStaged ? ActivityThumbs.meta(for: file.id)?.source ?? .staged : file.source
             ActivityThumbs.rememberSource(source, for: file.id)
             manifest.files[index].sent = true

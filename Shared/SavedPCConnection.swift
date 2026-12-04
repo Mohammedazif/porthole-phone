@@ -27,7 +27,7 @@ import Darwin
 import Network
 
 /// Tries the stored address and the PC's other verified addresses (another network,
-/// such as Tailscale) together; the first to answer with the pinned certificate wins.
+/// such as a VPN) together; the first to answer with the pinned certificate wins.
 /// Recovery accepts only the certificate from the original QR or manual pairing.
 final class SavedPCConnection {
     enum Failure: Error { case unavailable, localNetworkDenied }
