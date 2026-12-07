@@ -47,7 +47,10 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - PortholeBroadcast
+      - path: PortholeBroadcast
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: PortholeBroadcast/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - Shared/PortholeAppGroup.swift
       - Shared/TrustedPeer.swift
       - Shared/TrustedPeerTransport.swift
