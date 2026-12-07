@@ -171,8 +171,10 @@ jobs:
             if gh release view "$tag" >/dev/null 2>&1; then
               gh release upload "$tag" "$ipa"
             else
+              awk -v version="${tag#v}" '$1 == "##" && $2 == version { found = 1; next }
+                $1 == "##" && found { exit } found' release-files/CHANGELOG.md > release-notes.md
               gh release create "$tag" "$ipa" --verify-tag \
-                --title "Porthole phone ${tag#v}" --notes-file release-files/CHANGELOG.md
+                --title "Porthole for iPhone ${tag#v}" --notes-file release-notes.md
             fi
           else
             tag="ios-preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
