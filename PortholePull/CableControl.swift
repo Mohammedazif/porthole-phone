@@ -1,0 +1,86 @@
+import Foundation
+
+/// The PC can show an iPhone's screen through a USB cable. Any iPhone can be on
+/// the cable, so before its mouse and keyboard work there, the PC asks the
+/// connected app whether the cable picture is this iPhone's screen. Only an
+/// iPhone whose screen iOS reports as captured can say yes, and the person
+/// confirms it once for each PC.
+///
+/// PC: `CABLE SHOWN <serial>` when the cable picture appears, `CABLE GONE
+/// <serial>` when it goes. iPhone: `CABLE YES|NO <serial>`.
+enum CableControl {
+    /// Sent with the other capabilities after the greeting.
+    static let capabilityLine = "CABLE 1\n"
+
+    struct Notice: Equatable {
+        let serial: UInt32
+        let peerID: UUID
+    }
+
+    struct Question: Equatable {
+        let serial: UInt32
+        let pcName: String
+    }
+
+    /// `CABLE SHOWN 4` is (true, 4); `CABLE GONE 4` is (false, 4).
+    static func parse(_ line: String) -> (shown: Bool, serial: UInt32)? {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "CABLE", let serial = UInt32(parts[2]) else { return nil }
+        switch parts[1] {
+        case "SHOWN": return (true, serial)
+        case "GONE": return (false, serial)
+        default: return nil
+        }
+    }
+
+    static func answerLine(mine: Bool, serial: UInt32) -> String {
+        "CABLE \(mine ? "YES" : "NO") \(serial)\n"
+    }
+
+    enum Decision: Equatable {
+        /// This iPhone is on the cable, and this PC was allowed before.
+        case yes
+        /// This iPhone's screen isn't being captured: another iPhone is on the cable.
+        case no
+        /// Ask the person.
+        case ask
+        /// Decide later: right after the notice, or while Porthole is in the background.
+        case wait
+    }
+
+    /// `captured`: iOS reports this screen as captured. A Porthole broadcast is
+    /// a capture too, so then only the person can tell. `settled`: a moment has
+    /// passed since the notice, so a quick switch back doesn't ask. In the
+    /// background iOS may not report the capture, and can't ask.
+    static func decide(captured: Bool, broadcasting: Bool, allowedBefore: Bool,
+                       settled: Bool, foreground: Bool) -> Decision {
+        if captured && !broadcasting && allowedBefore { return .yes }
+        guard settled, foreground else { return .wait }
+        return captured ? .ask : .no
+    }
+}
+
+/// PCs the person allowed to use their mouse and keyboard over the cable, by
+/// certificate fingerprint.
+struct CableAllowance {
+    static let key = "porthole.cableControlPCs"
+    var defaults: UserDefaults = .standard
+
+    func allowed(_ fingerprint: String) -> Bool {
+        stored.contains(fingerprint.lowercased())
+    }
+
+    func allow(_ fingerprint: String) {
+        var pcs = stored
+        guard !pcs.contains(fingerprint.lowercased()) else { return }
+        pcs.append(fingerprint.lowercased())
+        defaults.set(pcs, forKey: Self.key)
+    }
+
+    func forget(_ fingerprint: String) {
+        let pcs = stored.filter { $0 != fingerprint.lowercased() }
+        defaults.set(pcs, forKey: Self.key)
+    }
+
+    private var stored: [String] { defaults.stringArray(forKey: Self.key) ?? [] }
+}

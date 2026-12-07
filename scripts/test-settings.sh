@@ -21,6 +21,12 @@ swiftc -swift-version 5 \
 "$test_dir/companion-switch-tests"
 
 swiftc -swift-version 5 \
+    "$task_root/PortholePull/CableControl.swift" \
+    "$task_root/Tests/CableControl/main.swift" \
+    -o "$test_dir/cable-control-tests"
+"$test_dir/cable-control-tests"
+
+swiftc -swift-version 5 \
     "$task_root/PortholePull/InputControlPreference.swift" \
     "$task_root/PortholePull/InputVerification.swift" \
     "$task_root/Tests/InputControls/main.swift" \

@@ -338,8 +338,19 @@ final class PullClient: ObservableObject {
     /// On `queue`: this connection asks to become the PC's active iPhone.
     private var claimsWhenOther = false
     private var connecting = false
-    @Published private(set) var fileSendPeer: TrustedPeer?
+    @Published private(set) var fileSendPeer: TrustedPeer? {
+        didSet {
+            guard fileSendPeer?.id != oldValue?.id else { return }
+            cableNotice = nil
+            cableQuestion = nil
+        }
+    }
     @Published private(set) var broadcastStatus: TrustedBroadcastStatus?
+    /// The PC asks whether its cable picture is this iPhone's screen
+    /// (CableControl). Main thread.
+    @Published private(set) var cableQuestion: CableControl.Question?
+    private var cableNotice: CableControl.Notice?
+    private let cableAllowance = CableAllowance()
     @Published private(set) var sharedPairingReady = false
     /// Saved PCs, in the order they were added, and the selected one's ID.
     @Published private(set) var savedPCs: [SavedPC] = []
@@ -537,6 +548,7 @@ final class PullClient: ObservableObject {
         let active = [requestedPeer, savedPeer()].compactMap { $0 }.contains { $0.samePairing(as: identity) }
         changeSavedPCs { _ = $0.forget(id) }
         ShareRecipientSuggestions.forget(identity)
+        cableAllowance.forget(identity.fingerprint)
         if active {
             forgetActivePC()
         } else {
@@ -1454,7 +1466,64 @@ final class PullClient: ObservableObject {
         refreshNotificationPermission(promptIfNeeded: linked)
         refreshBroadcastStatus()
         if linked { sendSystemPhoneName() }
+        considerCable(settled: true)
         if !disconnectedByPC, !linked, !connecting, requestedPeer != nil { connect() }
+    }
+
+    /// Answers the PC's cable notice (CableControl): at once for a PC allowed
+    /// before, otherwise once a moment has passed and Porthole is on screen.
+    /// Main thread.
+    private func considerCable(settled: Bool) {
+        guard let notice = cableNotice, let peer = fileSendPeer, peer.id == notice.peerID else { return }
+        let decision = CableControl.decide(captured: UIScreen.main.isCaptured, broadcasting: portholeBroadcasting,
+                                           allowedBefore: cableAllowance.allowed(peer.fingerprint),
+                                           settled: settled, foreground: foreground)
+        switch decision {
+        case .yes:
+            sendCableAnswer(mine: true, notice: notice)
+        case .no:
+            sendCableAnswer(mine: false, notice: notice)
+        case .ask:
+            if cableQuestion == nil {
+                cableQuestion = CableControl.Question(serial: notice.serial, pcName: deviceName)
+            }
+        case .wait:
+            guard !settled else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.cableNotice == notice else { return }
+                self.considerCable(settled: true)
+            }
+        }
+    }
+
+    /// A Porthole broadcast also makes iOS report the screen as captured.
+    private var portholeBroadcasting: Bool {
+        guard let snapshot = TrustedPeerStore.broadcastStatus(),
+              Date().timeIntervalSince(snapshot.updatedAt) < 8 else { return false }
+        switch snapshot.phase {
+        case .connecting, .live, .waitingForFrames, .reconnecting, .deliveryStopped: return true
+        case .ended, .failed: return false
+        }
+    }
+
+    /// The person's answer to "Use Mouse and Keyboard Over Cable?".
+    func answerCableQuestion(allow: Bool) {
+        guard let question = cableQuestion else { return }
+        cableQuestion = nil
+        guard let notice = cableNotice, notice.serial == question.serial,
+              let peer = fileSendPeer, peer.id == notice.peerID else { return }
+        if allow { cableAllowance.allow(peer.fingerprint) }
+        sendCableAnswer(mine: allow, notice: notice)
+    }
+
+    private func sendCableAnswer(mine: Bool, notice: CableControl.Notice) {
+        cableNotice = nil
+        cableQuestion = nil
+        let line = CableControl.answerLine(mine: mine, serial: notice.serial)
+        queue.async {
+            guard self.greeted, self.transportPeer?.id == notice.peerID else { return }
+            self.send(line)
+        }
     }
 
     func enteredBackground() {
@@ -1510,6 +1579,7 @@ final class PullClient: ObservableObject {
             fileQueue.async { Self.discardPendingSends(for: peer) }
             PairingCredential.remove(peer.credentialProfile)
             PendingPairing.clear(for: peer)
+            cableAllowance.forget(peer.fingerprint)
         }
         PairingCredential.remove(savedPeerKey)
         requestedPeer = nil
@@ -2142,7 +2212,8 @@ final class PullClient: ObservableObject {
             self.refreshNotificationPermission(promptIfNeeded: true)
         }
         if peer.resumable { send("FILES 2\nFILES 3\nQUEUE 1\n") }
-        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\nAPNS?\nADDRESSES?\n")
+        send("INBOX?\nINBOX? 4\nSHARE?\nIV?\nSCREEN? 2\nSCREEN? 3\nSCREEN? 4\nCHECK 1\n"
+             + CableControl.capabilityLine + "APNS?\nADDRESSES?\n")
         let capabilities = pendingPairingCapabilities
         pendingPairingCapabilities.removeAll()
         for capability in capabilities { handle(capability) }
@@ -2346,6 +2417,20 @@ final class PullClient: ObservableObject {
         }
         if line.hasPrefix("CHECK? ") {
             answerCheck(line, peer: peer)
+            return
+        }
+        if let cable = CableControl.parse(line) {
+            DispatchQueue.main.async {
+                guard self.fileSendPeer?.id == peer.id else { return }
+                if cable.shown {
+                    self.cableNotice = CableControl.Notice(serial: cable.serial, peerID: peer.id)
+                    self.cableQuestion = nil
+                    self.considerCable(settled: false)
+                } else if self.cableNotice?.serial == cable.serial {
+                    self.cableNotice = nil
+                    self.cableQuestion = nil
+                }
+            }
             return
         }
         if line == "CANCEL PULL" {

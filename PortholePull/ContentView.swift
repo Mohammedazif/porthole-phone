@@ -312,6 +312,14 @@ struct ContentView: View {
         .alert("Notice", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
             Button("OK", role: .cancel) { actionError = nil }
         } message: { Text(actionError ?? "") }
+        // The buttons answer; dismissing alone never does.
+        .alert("Use Mouse and Keyboard Over Cable?", isPresented: Binding(get: { client.cableQuestion != nil },
+                                                                           set: { _ in })) {
+            Button("Don’t Allow", role: .cancel) { client.answerCableQuestion(allow: false) }
+            Button("Allow") { client.answerCableQuestion(allow: true) }
+        } message: {
+            Text("“\(client.cableQuestion?.pcName ?? "")” is showing this iPhone’s screen through the cable.")
+        }
         .alert("Rename PC", isPresented: Binding(get: { renamingPC != nil }, set: { if !$0 { renamingPC = nil } })) {
             TextField("Name", text: $renameDraft)
             Button("Save") {
