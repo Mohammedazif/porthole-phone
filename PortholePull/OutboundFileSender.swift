@@ -931,8 +931,10 @@ final class OutboundFileSender: ObservableObject {
         Self.notify(about: files.first(where: { !$0.sent })) { SendNotice.paused(pc: pc, thumbnail: $0) }
     }
 
-    /// Posts with the item's thumbnail, made off the sending queue.
+    /// Posts with the item's thumbnail, made off the sending queue. Nothing,
+    /// not even the thumbnail, while File notifications are off.
     private static func notify(about item: Item?, _ post: @escaping (URL?) -> Void) {
+        guard PhoneNotice.enabled else { return }
         Task {
             var thumbnail: URL?
             if let item { thumbnail = await TransferThumbnail.attachmentFile(for: item.source, url: item.url, id: item.id) }

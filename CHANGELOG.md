@@ -24,6 +24,7 @@
 
 - A PC that pairs again is listed once.
 - Removing a received file from Activity asks for confirmation.
+- Turning off File notifications also stops and clears alerts about files you send.
 
 ## 0.1.0 (77) — November 29, 2026
 

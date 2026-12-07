@@ -104,6 +104,7 @@ enum PhoneNotice {
         let center = UNUserNotificationCenter.current()
         func shouldRemove(_ request: UNNotificationRequest) -> Bool {
             request.content.userInfo["file"] is String || request.identifier.hasPrefix("porthole.drag.")
+                || request.identifier.hasPrefix(SendNotice.key + ".")
         }
         center.getPendingNotificationRequests { requests in
             center.removePendingNotificationRequests(withIdentifiers: requests.filter(shouldRemove).map(\.identifier))

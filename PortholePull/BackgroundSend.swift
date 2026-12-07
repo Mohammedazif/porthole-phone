@@ -219,6 +219,8 @@ enum SendNotice {
     }
 
     static func post(title: String, body: String, action: Action, thumbnail: URL?) {
+        // File notifications off in Settings: no alert about a send either.
+        guard PhoneNotice.enabled else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
