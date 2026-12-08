@@ -10,6 +10,10 @@ enum TrustedPeerTransport {
     /// A pinned leaf identifies this peer even on a local IP or with a self-signed cert.
     /// The shared screen goes as interactive video and the controls as
     /// responsive data, so they keep the Wi-Fi first.
+    /// Set by the app, not its extensions: the loopback port that carries a
+    /// connection to this PC port through the USB cable, when it does now.
+    static var cableRoute: ((TrustedPeer, NWEndpoint.Port) -> NWEndpoint.Port?)?
+
     /// `host` overrides the peer's address (the cable link's loopback relay);
     /// the pinned certificate still decides.
     static func connection(to peer: TrustedPeer, port: NWEndpoint.Port, wifiOnly: Bool = false,
@@ -37,6 +41,9 @@ enum TrustedPeerTransport {
             parameters.serviceClass = .bestEffort
         case 47732: parameters.serviceClass = .interactiveVideo
         default: parameters.serviceClass = .responsiveData
+        }
+        if host == nil, !wifiOnly, let relay = cableRoute?(peer, port) {
+            return NWConnection(host: "127.0.0.1", port: relay, using: parameters)
         }
         return NWConnection(host: NWEndpoint.Host(host ?? peer.host), port: port, using: parameters)
     }

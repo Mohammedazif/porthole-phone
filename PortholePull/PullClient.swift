@@ -319,8 +319,6 @@ final class PullClient: ObservableObject {
     private let queue = DispatchQueue(label: "porthole.pull")
     /// The link to a PC through the USB cable (no Wi-Fi needed).
     private let cableTunnel = CableTunnel()
-    /// The current connection runs through the cable. On `queue`.
-    private var viaCable = false
     private var connection: NWConnection?
     private var buffer = Data()
     private var greeted = false
@@ -461,23 +459,27 @@ final class PullClient: ObservableObject {
         cableTunnel.onArrival = { [weak self] fingerprint in
             DispatchQueue.main.async { self?.cableLinkArrived(fingerprint) }
         }
+        // Files go the way the session goes: through the cable when it does.
+        let tunnel = cableTunnel
+        TrustedPeerTransport.cableRoute = { peer, port in
+            guard port.rawValue == 47733, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint),
+                  tunnel.carries(fingerprint) else { return nil }
+            return NWEndpoint.Port(rawValue: CableControl.filesRelayPort)
+        }
         cableTunnel.start()
     }
 
-    /// The PC on the cable said hello: connect through the cable to the
-    /// selected PC, unless the link over Wi-Fi is busy with a transfer. Main thread.
+    /// The PC on the cable holds a link open: connect through it to the
+    /// selected PC, unless the link over Wi-Fi is busy with a transfer (the
+    /// link stays for later). Main thread.
     private func cableLinkArrived(_ fingerprint: String) {
         guard let peer = requestedPeer, TrustedPeer.normalizeFingerprint(peer.fingerprint) == fingerprint,
+              foreground || backgroundAudio?.requested == true,
               !disconnectedByPC, !waitingForOtherIPhone, receiveProgress == nil,
-              PairingCredential.load(peer.credentialProfile) != nil else {
-            cableTunnel.decline()
-            return
-        }
+              PairingCredential.load(peer.credentialProfile) != nil else { return }
         queue.async {
-            guard !self.viaCable, !self.sendingOriginal, !self.matching, !self.exporting, !self.choicePending else {
-                self.cableTunnel.decline()
-                return
-            }
+            guard !self.cableTunnel.carries(fingerprint), !self.sendingOriginal, !self.matching,
+                  !self.exporting, !self.choicePending else { return }
             self.resetTransport()
             DispatchQueue.main.async {
                 guard self.requestedPeer?.id == peer.id else { return }
@@ -1693,7 +1695,7 @@ final class PullClient: ObservableObject {
     }
 
     private func resetTransport() {
-        viaCable = false
+        cableTunnel.setCarried(nil)
         savedPCSearch?.cancel()
         savedPCSearch = nil
         waitingForLocalNetwork = false
@@ -1851,7 +1853,7 @@ final class PullClient: ObservableObject {
             // Through the cable when the PC has just opened it: no Wi-Fi needed.
             if savedKey != nil, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint),
                self.cableTunnel.isWaiting(for: fingerprint), let relay = NWEndpoint.Port(rawValue: CableControl.relayPort) {
-                self.viaCable = true
+                self.cableTunnel.setCarried(fingerprint)
                 DiagnosticLog.note("connection: through the cable")
                 let link = TrustedPeerTransport.connection(to: peer, port: relay, host: "127.0.0.1")
                 self.openTransport(link, to: peer, token: token, ready: false)
@@ -1976,6 +1978,9 @@ final class PullClient: ObservableObject {
     }
 
     private func disconnect(_ peer: TrustedPeer, message: String, retry: Bool = true) {
+        // The cable drops for a moment whenever the PC starts or ends its
+        // picture: give it time to come back before trying Wi-Fi.
+        let wasCable = cableTunnel.carriesAny
         resetTransport()
         DispatchQueue.main.async {
             guard self.requestedPeer?.id == peer.id else { return }
@@ -1985,7 +1990,7 @@ final class PullClient: ObservableObject {
             }
             self.connecting = false
             self.status = message
-            if retry { self.scheduleReconnect() }
+            if retry { self.scheduleReconnect(after: wasCable ? 5 : 0) }
             else { self.backgroundAudio?.setRequested(false) }
         }
     }
@@ -3476,7 +3481,7 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(after minimum: Int = 0) {
         guard (foreground || backgroundAudio?.requested == true), !disconnectedByPC, !waitingForOtherIPhone,
               let peer = requestedPeer else { return }
         reconnectWork?.cancel()
@@ -3484,7 +3489,7 @@ final class PullClient: ObservableObject {
             status = "Pairing could not finish. Tap Connect to retry, or use the current code shown on your PC."
             return
         }
-        let delay = min(2 << min(reconnectAttempt, 3), 15)
+        let delay = max(min(2 << min(reconnectAttempt, 3), 15), minimum)
         reconnectAttempt += 1
         if reconnectAttempt <= 3 || reconnectAttempt % 20 == 0 {
             let state = foreground ? "open" : backgroundAudio?.running == true

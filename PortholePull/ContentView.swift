@@ -1175,7 +1175,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             if cableSharing {
                 OliveSegmentedPicker(label: "Play sound on", selection: cableSoundBinding,
-                                     options: [SoundMode.iPhone, .pc], title: { $0.label })
+                                     options: [SoundMode.pc, .iPhone], title: { $0.label })
             } else {
                 OliveSegmentedPicker(label: "Play sound on", selection: soundModeBinding,
                                      options: SoundMode.allCases, title: { $0.label })
@@ -1652,8 +1652,9 @@ struct ContentView: View {
             }
 
             Section {
-                Picker(selection: soundModeBinding) {
-                    ForEach(SoundMode.allCases) { mode in
+                // Over the cable iOS plays the sound in one place only.
+                Picker(selection: cableSharing ? cableSoundBinding : soundModeBinding) {
+                    ForEach(cableSharing ? [SoundMode.pc, .iPhone] : SoundMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 } label: {
@@ -1666,7 +1667,7 @@ struct ContentView: View {
                 if client.linked && (client.fileSendPeer?.screenProtocolVersion ?? 1) < 2 {
                     Text("Update Porthole on your PC to play sound there.")
                 } else {
-                    Text("\(soundMode.help) Synced with PC.")
+                    Text("\(shownSoundMode.help) Synced with PC.")
                 }
             }
 

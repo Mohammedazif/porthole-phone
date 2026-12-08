@@ -53,10 +53,15 @@ enum CableControl {
     static let startLine = "CABLE START\n"
 
     /// The app's link through the cable (CableTunnel): the PC reaches
-    /// `tunnelPort` through the iPhone's USB service, the app's own TLS
-    /// connection enters at `relayPort`.
+    /// `tunnelPort` through the iPhone's USB service; the app's own TLS
+    /// connections enter at a relay port for each of the PC's services.
     static let tunnelPort: UInt16 = 47739
-    static let relayPort: UInt16 = 47740
+    static let relayPort: UInt16 = 47740 // the app's session (PC 47731)
+    static let filesRelayPort: UInt16 = 47741 // files (PC 47733)
+    static let relays: [UInt16: UInt16] = [relayPort: 47731, filesRelayPort: 47733]
+
+    /// Which of the PC's services a link through the cable is for.
+    static func useLine(_ pcPort: UInt16) -> String { "USE \(pcPort)\n" }
 
     /// `PORTHOLE CABLE 1 <fingerprint>`, the PC's first line through the
     /// cable: its normalized certificate fingerprint.

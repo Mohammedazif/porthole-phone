@@ -1,46 +1,75 @@
 import Foundation
 import Network
 
-/// Porthole's link to a PC through the USB cable. The PC opens
-/// `CableControl.tunnelPort` through the iPhone's USB service (only a PC this
-/// iPhone trusts can) and says which PC it is. The app's usual TLS connection,
-/// pinned to that PC, then enters at `CableControl.relayPort` and runs through
-/// it end to end, so the cable needs no Wi-Fi. Both ports are loopback only.
+/// Porthole's link to a PC through the USB cable. While the iPhone is plugged
+/// in, the PC keeps one link open to `CableControl.tunnelPort` through the
+/// iPhone's USB service (only a PC this iPhone trusts can) and says which PC
+/// it is. A connection the app makes to that PC (its session, or a file) can
+/// enter at a loopback relay port instead of going over Wi-Fi: the waiting
+/// link then says which of the PC's services it's for and carries the app's
+/// own pinned TLS end to end. All ports are loopback only.
 final class CableTunnel {
+    /// One link from the PC: waiting until it's joined to an app connection.
+    private final class Link {
+        let outer: NWConnection
+        var fingerprint: String?
+        /// The hello, then any bytes from the PC before the link is joined.
+        var held = Data()
+        var inner: NWConnection?
+        init(_ outer: NWConnection) { self.outer = outer }
+    }
+
     private let queue = DispatchQueue(label: "porthole.cable-tunnel")
-    private var tunnelListener: NWListener?
-    private var relayListener: NWListener?
+    private var listeners: [UInt16: NWListener] = [:]
     private var restartScheduled = false
-    /// A link from the PC not used yet: the PC's fingerprint, and any bytes after its hello.
-    private var waiting: (link: NWConnection, fingerprint: String, extra: Data)?
-    /// The PC said hello through the cable (its normalized fingerprint). Set
+    /// The link the PC keeps open for the next connection.
+    private var spare: Link?
+    /// App connections waiting a moment for the PC's next link.
+    private var waitingRelays: [(inner: NWConnection, pcPort: UInt16)] = []
+    private let lock = NSLock()
+    private var carriedFingerprint: String?
+    /// A PC said hello through the cable (its normalized fingerprint). Set
     /// before `start()`; called on the tunnel's queue.
     var onArrival: ((String) -> Void)?
 
-    /// Listens on both ports; again after they fail (Porthole was suspended).
+    /// Listens on all ports; again after they fail (Porthole was suspended).
     func start() {
         queue.async { self.listen() }
     }
 
-    /// Whether a link from the PC with this normalized fingerprint waits to be used.
+    /// Whether a link from the PC with this normalized fingerprint is waiting.
     func isWaiting(for fingerprint: String) -> Bool {
-        queue.sync { waiting?.fingerprint == fingerprint }
+        queue.sync { spare?.fingerprint == fingerprint }
     }
 
-    /// Not now: the PC tries again later.
-    func decline() {
-        queue.async {
-            self.waiting?.link.cancel()
-            self.waiting = nil
-        }
+    /// The app's session with this PC (normalized fingerprint) runs through
+    /// the cable, or with none (nil): its other connections follow it.
+    func setCarried(_ fingerprint: String?) {
+        lock.lock()
+        carriedFingerprint = fingerprint
+        lock.unlock()
+    }
+
+    func carries(_ fingerprint: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return carriedFingerprint == fingerprint
+    }
+
+    var carriesAny: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return carriedFingerprint != nil
     }
 
     private func listen() {
-        if tunnelListener == nil {
-            tunnelListener = makeListener(port: CableControl.tunnelPort) { [weak self] in self?.acceptTunnel($0) }
+        if listeners[CableControl.tunnelPort] == nil {
+            listeners[CableControl.tunnelPort] = makeListener(port: CableControl.tunnelPort) { [weak self] in
+                self?.acceptTunnel($0)
+            }
         }
-        if relayListener == nil {
-            relayListener = makeListener(port: CableControl.relayPort) { [weak self] in self?.acceptRelay($0) }
+        for (relay, pcPort) in CableControl.relays where listeners[relay] == nil {
+            listeners[relay] = makeListener(port: relay) { [weak self] in self?.acceptRelay($0, pcPort: pcPort) }
         }
     }
 
@@ -57,8 +86,7 @@ final class CableTunnel {
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             guard let self, let listener, case .failed = state else { return }
             listener.cancel()
-            if self.tunnelListener === listener { self.tunnelListener = nil }
-            if self.relayListener === listener { self.relayListener = nil }
+            for (key, value) in self.listeners where value === listener { self.listeners[key] = nil }
             self.restartLater()
         }
         listener.start(queue: queue)
@@ -74,61 +102,102 @@ final class CableTunnel {
         }
     }
 
-    private func acceptTunnel(_ link: NWConnection) {
-        link.start(queue: queue)
-        readHello(link, buffer: Data())
+    private func acceptTunnel(_ outer: NWConnection) {
+        let link = Link(outer)
+        outer.start(queue: queue)
+        read(link)
     }
 
-    private func readHello(_ link: NWConnection, buffer: Data) {
-        link.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, complete, error in
+    /// Reads from the PC for as long as the link lasts: the hello first, then
+    /// what goes to the app's connection once joined.
+    private func read(_ link: Link) {
+        link.outer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
             guard let self else { return }
-            var buffer = buffer
-            if let data { buffer.append(data) }
-            if let newline = buffer.firstIndex(of: 10) {
-                guard let fingerprint = CableControl.parseHello(String(decoding: buffer[..<newline], as: UTF8.self))
-                else { link.cancel(); return }
-                self.waiting?.link.cancel()
-                self.waiting = (link, fingerprint, Data(buffer[buffer.index(after: newline)...]))
-                // The PC gives up on a link the app doesn't take within 5 s.
-                self.queue.asyncAfter(deadline: .now() + 4) { [weak link] in
-                    guard let link, self.waiting?.link === link else { return }
-                    link.cancel()
-                    self.waiting = nil
+            let ended = complete || error != nil
+            if let data, !data.isEmpty {
+                if let inner = link.inner {
+                    inner.send(content: data, completion: .contentProcessed { sendError in
+                        if ended || sendError != nil { self.end(link) } else { self.read(link) }
+                    })
+                    return
                 }
-                self.onArrival?(fingerprint)
-                return
+                link.held.append(data)
+                if link.fingerprint == nil {
+                    if let newline = link.held.firstIndex(of: 10) {
+                        guard let fingerprint = CableControl.parseHello(
+                            String(decoding: link.held[link.held.startIndex..<newline], as: UTF8.self))
+                        else { self.end(link); return }
+                        link.fingerprint = fingerprint
+                        link.held = Data(link.held[link.held.index(after: newline)...])
+                        if !ended { self.offer(link) }
+                    } else if link.held.count > 256 {
+                        self.end(link)
+                        return
+                    }
+                }
             }
-            guard !complete, error == nil, buffer.count < 256 else { link.cancel(); return }
-            self.readHello(link, buffer: buffer)
+            if ended { self.end(link) } else { self.read(link) }
         }
     }
 
-    /// The app's own TLS connection: joined to the waiting link from the PC.
-    private func acceptRelay(_ inner: NWConnection) {
-        guard let tunnel = waiting else { inner.cancel(); return }
-        waiting = nil
-        inner.start(queue: queue)
-        let outer = tunnel.link
-        if !tunnel.extra.isEmpty { inner.send(content: tunnel.extra, completion: .idempotent) }
-        pipe(from: outer, to: inner)
-        pipe(from: inner, to: outer)
+    /// A new link from the PC: for an app connection waiting for one, or kept.
+    private func offer(_ link: Link) {
+        guard let fingerprint = link.fingerprint else { return }
+        if !waitingRelays.isEmpty {
+            let relay = waitingRelays.removeFirst()
+            join(link, to: relay.inner, pcPort: relay.pcPort)
+            return
+        }
+        // The PC keeps one: a newer link means it gave up on the older one.
+        if let old = spare, old !== link { end(old) }
+        spare = link
+        onArrival?(fingerprint)
     }
 
-    private func pipe(from source: NWConnection, to target: NWConnection) {
-        source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+    private func end(_ link: Link) {
+        link.outer.cancel()
+        link.inner?.cancel()
+        if spare === link { spare = nil }
+    }
+
+    /// One of the app's own TLS connections, for one of the PC's services.
+    private func acceptRelay(_ inner: NWConnection, pcPort: UInt16) {
+        inner.start(queue: queue)
+        if let link = spare {
+            spare = nil
+            join(link, to: inner, pcPort: pcPort)
+            return
+        }
+        // The PC opens its next link at once after the last one was used.
+        waitingRelays.append((inner, pcPort))
+        queue.asyncAfter(deadline: .now() + 3) { [weak self, weak inner] in
+            guard let self, let inner,
+                  let index = self.waitingRelays.firstIndex(where: { $0.inner === inner }) else { return }
+            self.waitingRelays.remove(at: index)
+            inner.cancel()
+        }
+    }
+
+    private func join(_ link: Link, to inner: NWConnection, pcPort: UInt16) {
+        link.inner = inner
+        link.outer.send(content: Data(CableControl.useLine(pcPort).utf8), completion: .idempotent)
+        if !link.held.isEmpty {
+            inner.send(content: link.held, completion: .idempotent)
+            link.held = Data()
+        }
+        pipe(from: inner, to: link)
+    }
+
+    private func pipe(from inner: NWConnection, to link: Link) {
+        inner.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
             guard let self else { return }
             let ended = complete || error != nil
             guard let data, !data.isEmpty else {
-                if ended { source.cancel(); target.cancel() } else { self.pipe(from: source, to: target) }
+                if ended { self.end(link) } else { self.pipe(from: inner, to: link) }
                 return
             }
-            target.send(content: data, completion: .contentProcessed { sendError in
-                if ended || sendError != nil {
-                    source.cancel()
-                    target.cancel()
-                } else {
-                    self.pipe(from: source, to: target)
-                }
+            link.outer.send(content: data, completion: .contentProcessed { sendError in
+                if ended || sendError != nil { self.end(link) } else { self.pipe(from: inner, to: link) }
             })
         }
     }
