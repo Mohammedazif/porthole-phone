@@ -2086,8 +2086,9 @@ final class PullClient: ObservableObject {
     }
 
     private func disconnect(_ peer: TrustedPeer, message: String, retry: Bool = true) {
-        // The cable drops for a moment whenever the PC starts or ends its
-        // picture: give it time to come back before trying Wi-Fi.
+        // The cable drops for a few seconds whenever the PC starts or ends its
+        // picture: give it time to come back before trying Wi-Fi. A link
+        // arriving through it meanwhile connects at once (cableLinkArrived).
         let wasCable = cableTunnel.carriesAny
         resetTransport()
         DispatchQueue.main.async {
@@ -2100,7 +2101,7 @@ final class PullClient: ObservableObject {
             self.status = message
             // Wi-Fi chosen but lost: back to USB, if it's there.
             if !wasCable { self.preferWiFi = false }
-            if retry { self.scheduleReconnect(after: wasCable ? 5 : 0) }
+            if retry { self.scheduleReconnect(after: wasCable ? 10 : 0) }
             else { self.backgroundAudio?.setRequested(false) }
         }
     }
