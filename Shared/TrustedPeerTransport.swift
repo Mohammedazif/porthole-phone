@@ -10,7 +10,10 @@ enum TrustedPeerTransport {
     /// A pinned leaf identifies this peer even on a local IP or with a self-signed cert.
     /// The shared screen goes as interactive video and the controls as
     /// responsive data, so they keep the Wi-Fi first.
-    static func connection(to peer: TrustedPeer, port: NWEndpoint.Port, wifiOnly: Bool = false) -> NWConnection {
+    /// `host` overrides the peer's address (the cable link's loopback relay);
+    /// the pinned certificate still decides.
+    static func connection(to peer: TrustedPeer, port: NWEndpoint.Port, wifiOnly: Bool = false,
+                           host: String? = nil) -> NWConnection {
         let options = NWProtocolTLS.Options()
         let security = options.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(security, .TLSv13)
@@ -35,7 +38,7 @@ enum TrustedPeerTransport {
         case 47732: parameters.serviceClass = .interactiveVideo
         default: parameters.serviceClass = .responsiveData
         }
-        return NWConnection(host: NWEndpoint.Host(peer.host), port: port, using: parameters)
+        return NWConnection(host: NWEndpoint.Host(host ?? peer.host), port: port, using: parameters)
     }
 
     /// Call once after TLS becomes ready, with the caller's connection deadline active.

@@ -52,6 +52,23 @@ enum CableControl {
     /// Over Cable: show this iPhone's screen through the cable.
     static let startLine = "CABLE START\n"
 
+    /// The app's link through the cable (CableTunnel): the PC reaches
+    /// `tunnelPort` through the iPhone's USB service, the app's own TLS
+    /// connection enters at `relayPort`.
+    static let tunnelPort: UInt16 = 47739
+    static let relayPort: UInt16 = 47740
+
+    /// `PORTHOLE CABLE 1 <fingerprint>`, the PC's first line through the
+    /// cable: its normalized certificate fingerprint.
+    static func parseHello(_ line: String) -> String? {
+        let prefix = "PORTHOLE CABLE 1 "
+        guard line.hasPrefix(prefix) else { return nil }
+        let digits = line.dropFirst(prefix.count).lowercased()
+        guard digits.utf8.count == 64,
+              digits.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return digits
+    }
+
     /// `CABLE READY 1`: an iPhone on the PC's cable can be shown (Over Cable);
     /// `CABLE READY 0`: not any more.
     static func parseReady(_ line: String) -> Bool? {

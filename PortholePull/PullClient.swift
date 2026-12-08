@@ -317,6 +317,10 @@ final class PullClient: ObservableObject {
         return ActivityHistoryStore(root: support.appendingPathComponent("PortholeActivity", isDirectory: true))
     }()
     private let queue = DispatchQueue(label: "porthole.pull")
+    /// The link to a PC through the USB cable (no Wi-Fi needed).
+    private let cableTunnel = CableTunnel()
+    /// The current connection runs through the cable. On `queue`.
+    private var viaCable = false
     private var connection: NWConnection?
     private var buffer = Data()
     private var greeted = false
@@ -454,6 +458,37 @@ final class PullClient: ObservableObject {
             self.showReceiveProgress(receive)
         }
         loadSavedPCs()
+        cableTunnel.onArrival = { [weak self] fingerprint in
+            DispatchQueue.main.async { self?.cableLinkArrived(fingerprint) }
+        }
+        cableTunnel.start()
+    }
+
+    /// The PC on the cable said hello: connect through the cable to the
+    /// selected PC, unless the link over Wi-Fi is busy with a transfer. Main thread.
+    private func cableLinkArrived(_ fingerprint: String) {
+        guard let peer = requestedPeer, TrustedPeer.normalizeFingerprint(peer.fingerprint) == fingerprint,
+              !disconnectedByPC, !waitingForOtherIPhone, receiveProgress == nil,
+              PairingCredential.load(peer.credentialProfile) != nil else {
+            cableTunnel.decline()
+            return
+        }
+        queue.async {
+            guard !self.viaCable, !self.sendingOriginal, !self.matching, !self.exporting, !self.choicePending else {
+                self.cableTunnel.decline()
+                return
+            }
+            self.resetTransport()
+            DispatchQueue.main.async {
+                guard self.requestedPeer?.id == peer.id else { return }
+                self.reconnectWork?.cancel()
+                self.reconnectWork = nil
+                self.setDisconnected()
+                self.connecting = false
+                self.reconnectAttempt = 0
+                self.connectCurrentPeer()
+            }
+        }
     }
 
     // MARK: Saved PCs
@@ -1467,6 +1502,7 @@ final class PullClient: ObservableObject {
 
     func cameForward() {
         foreground = true
+        cableTunnel.start()
         backgroundAudio?.setRequested(false)
         volumeRelay.prepare()  // the system slider is built while Porthole is on screen
         volumeRelay.setForeground(true)
@@ -1657,6 +1693,7 @@ final class PullClient: ObservableObject {
     }
 
     private func resetTransport() {
+        viaCable = false
         savedPCSearch?.cancel()
         savedPCSearch = nil
         waitingForLocalNetwork = false
@@ -1811,6 +1848,15 @@ final class PullClient: ObservableObject {
                 return
             }
             self.transportPeer = peer
+            // Through the cable when the PC has just opened it: no Wi-Fi needed.
+            if savedKey != nil, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint),
+               self.cableTunnel.isWaiting(for: fingerprint), let relay = NWEndpoint.Port(rawValue: CableControl.relayPort) {
+                self.viaCable = true
+                DiagnosticLog.note("connection: through the cable")
+                let link = TrustedPeerTransport.connection(to: peer, port: relay, host: "127.0.0.1")
+                self.openTransport(link, to: peer, token: token, ready: false)
+                return
+            }
             if savedKey != nil {
                 let search = SavedPCConnection(peer: peer, port: 47731, queue: self.queue,
                                                recoverAddress: recoverAddress, otherHosts: otherHosts)
