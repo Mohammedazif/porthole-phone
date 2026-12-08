@@ -1127,7 +1127,9 @@ struct ContentView: View {
         if isPortholeBroadcasting || cableSharing {
             hideSharing = false
         } else if client.cableReady && !captured {
-            choosingShareRoute = true
+            // Connected over USB with no Wi-Fi to the PC: Over Wi-Fi can't work.
+            if client.connectedViaUSB && !client.wifiRoute { client.startCableSharing() }
+            else { choosingShareRoute = true }
         } else {
             startBroadcast()
         }
