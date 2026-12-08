@@ -22,6 +22,13 @@ enum CableControl {
         let pcName: String
     }
 
+    /// This iPhone confirmed the cable picture: it is shared through the cable.
+    struct Sharing: Equatable {
+        let serial: UInt32
+        let peerID: UUID
+        let since: Date
+    }
+
     /// `CABLE SHOWN 4` is (true, 4); `CABLE GONE 4` is (false, 4).
     static func parse(_ line: String) -> (shown: Bool, serial: UInt32)? {
         let parts = line.split(separator: " ", omittingEmptySubsequences: false)
@@ -35,6 +42,24 @@ enum CableControl {
 
     static func answerLine(mine: Bool, serial: UInt32) -> String {
         "CABLE \(mine ? "YES" : "NO") \(serial)\n"
+    }
+
+    /// Stop sharing: the PC drops the cable picture; it can be shown again.
+    static func stopLine(serial: UInt32) -> String {
+        "CABLE STOP \(serial)\n"
+    }
+
+    /// Over Cable: show this iPhone's screen through the cable.
+    static let startLine = "CABLE START\n"
+
+    /// `CABLE READY 1`: an iPhone on the PC's cable can be shown (Over Cable);
+    /// `CABLE READY 0`: not any more.
+    static func parseReady(_ line: String) -> Bool? {
+        switch line {
+        case "CABLE READY 1": return true
+        case "CABLE READY 0": return false
+        default: return nil
+        }
     }
 
     enum Decision: Equatable {

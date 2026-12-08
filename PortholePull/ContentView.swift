@@ -76,6 +76,7 @@ struct ContentView: View {
     @State private var shareStarted: Date?
     @State private var broadcastStopRequestedAt: Date?
     @State private var confirmingStopBroadcast = false
+    @State private var choosingShareRoute = false
     @State private var activityFilter = 0
     /// The fingerprint of the PC Activity shows; nil shows every PC.
     @State private var activityPC: String?
@@ -123,7 +124,7 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             NavigationStack {
                 Group {
-                    if isPortholeBroadcasting && !hideSharing {
+                    if (isPortholeBroadcasting || cableSharing) && !hideSharing {
                         sharingScreen
                     } else if client.linked {
                         connected
@@ -251,6 +252,9 @@ struct ContentView: View {
                 endSendBackgroundTask()
             }
         }
+        .onChange(of: client.cableSharing) { old, new in
+            if old == nil, new != nil { hideSharing = false }
+        }
         .onChange(of: client.fileSendPeer) { _, peer in
             fileSender.refreshPending(for: peer)
             handleSendNotice()
@@ -307,6 +311,15 @@ struct ContentView: View {
         }
         .confirmationDialog("Stop screen sharing?", isPresented: $confirmingStopBroadcast, titleVisibility: .visible) {
             Button("Stop sharing", role: .destructive, action: stopBroadcast)
+            Button("Cancel", role: .cancel) { }
+        }
+        // An iPhone is on the PC's cable: share through it, or broadcast over Wi-Fi.
+        .confirmationDialog("Share Screen", isPresented: $choosingShareRoute, titleVisibility: .hidden) {
+            Button("Over Wi-Fi") {
+                // The broadcast picker opens once this sheet has gone.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startBroadcast() }
+            }
+            Button("Over Cable") { client.startCableSharing() }
             Button("Cancel", role: .cancel) { }
         }
         .alert("Notice", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
@@ -997,6 +1010,14 @@ struct ContentView: View {
         }
     }
 
+    /// Shared through the cable (not a broadcast): iOS can't be stopped from here,
+    /// the PC drops the cable picture instead.
+    private var cableSharing: Bool { client.cableSharing != nil && !isPortholeBroadcasting }
+
+    private var sharingStarted: Date? {
+        cableSharing ? client.cableSharing?.since : isLive ? shareStarted : nil
+    }
+
     private var deliveryStopped: Bool { client.broadcastStatus?.phase == .deliveryStopped }
 
     private var isLive: Bool { client.broadcastStatus?.phase == .live }
@@ -1028,6 +1049,10 @@ struct ContentView: View {
     }
 
     private func stopBroadcast() {
+        if cableSharing {
+            client.stopCableSharing()
+            return
+        }
         if client.requestBroadcastStop() { broadcastStopRequestedAt = Date() }
         else { actionError = "Open Control Center, then tap the active Screen Recording control to stop the broadcast." }
     }
@@ -1037,7 +1062,7 @@ struct ContentView: View {
         return VStack(spacing: 10) {
             Button(action: activateShareScreen) {
                 PortholeLens(diameter: diameter) {
-                    shareLensLabel(active: isPortholeBroadcasting)
+                    shareLensLabel(active: isPortholeBroadcasting || cableSharing)
                 }
                 .contentShape(Circle())
             }
@@ -1068,7 +1093,8 @@ struct ContentView: View {
                 .font(.system(size: 29, weight: .medium))
                 .foregroundStyle(PortholeColors.onDark)
                 .accessibilityHidden(true)
-            Text(active ? "Show broadcast" : "Share screen").font(.subheadline.weight(.semibold))
+            Text(active ? (cableSharing ? "Show sharing" : "Show broadcast") : "Share screen")
+                .font(.subheadline.weight(.semibold))
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, minHeight: 44)
@@ -1076,9 +1102,17 @@ struct ContentView: View {
     }
 
     private func activateShareScreen() {
-        if isPortholeBroadcasting {
+        if isPortholeBroadcasting || cableSharing {
             hideSharing = false
-        } else if captured || BroadcastPickerTrigger.extensionIdentifier == nil || !client.canStartBroadcast {
+        } else if client.cableReady && !captured {
+            choosingShareRoute = true
+        } else {
+            startBroadcast()
+        }
+    }
+
+    private func startBroadcast() {
+        if captured || BroadcastPickerTrigger.extensionIdentifier == nil || !client.canStartBroadcast {
             actionError = client.sharedPairingIssue ?? broadcastHelp
         } else if !broadcastPicker.present() {
             actionError = "In Control Center, touch and hold Screen Recording, then choose Porthole."
@@ -1086,6 +1120,7 @@ struct ContentView: View {
     }
 
     private var broadcastHelp: String {
+        if cableSharing { return "Sharing through the cable." }
         if deliveryStopped { return "Finish in Control Center." }
         if isPortholeBroadcasting { return "View or stop screen sharing." }
         if let status = client.broadcastStatus, status.phase == .failed, let message = status.message { return message }
@@ -1122,16 +1157,32 @@ struct ContentView: View {
         )
     }
 
+    /// Over the cable iOS plays the sound on the iPhone or sends all of it to
+    /// the PC, so Both plays on the PC.
+    private var cableSoundBinding: Binding<SoundMode> {
+        Binding(get: { soundMode == .iPhone ? .iPhone : .pc },
+                set: { soundModeBinding.wrappedValue = $0 })
+    }
+
+    private var shownSoundMode: SoundMode {
+        cableSharing && soundMode == .both ? .pc : soundMode
+    }
+
     private var soundPicker: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Play sound on")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            OliveSegmentedPicker(label: "Play sound on", selection: soundModeBinding,
-                                 options: SoundMode.allCases, title: { $0.label })
-            Text(soundMode.help)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            if cableSharing {
+                OliveSegmentedPicker(label: "Play sound on", selection: cableSoundBinding,
+                                     options: [SoundMode.iPhone, .pc], title: { $0.label })
+            } else {
+                OliveSegmentedPicker(label: "Play sound on", selection: soundModeBinding,
+                                     options: SoundMode.allCases, title: { $0.label })
+                Text(soundMode.help)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1154,21 +1205,23 @@ struct ContentView: View {
             HStack {
                 GlassIconButton(systemImage: "chevron.backward", label: "Back") { hideSharing = true }
                 Spacer()
-                Label(broadcastLabel, systemImage: isLive && !stoppingBroadcast ? "dot.radiowaves.left.and.right" : "clock")
+                Label(cableSharing ? "Cable" : broadcastLabel,
+                      systemImage: cableSharing ? "cable.connector"
+                          : isLive && !stoppingBroadcast ? "dot.radiowaves.left.and.right" : "clock")
                     .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(.thinMaterial, in: Capsule())
             }
             VStack(spacing: 4) {
-                Text(isLive ? "Sharing to" : "Connecting to")
+                Text(isLive || cableSharing ? "Sharing to" : "Connecting to")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text(deviceTitle)
                     .font(.largeTitle.bold())
                     .multilineTextAlignment(.center)
             }
-            if isLive, let started = shareStarted {
+            if let started = sharingStarted {
                 TimelineView(.periodic(from: started, by: 1)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
                     PortholeLens(diameter: diameter) {
@@ -1198,13 +1251,13 @@ struct ContentView: View {
             }
             let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
             layout {
-                statCard("Video", "Up to 30 fps")
-                statCard("Sound", soundMode.label)
+                statCard("Video", cableSharing ? "Cable" : "Up to 30 fps")
+                statCard("Sound", shownSoundMode.label)
                 statCard("Input", input.mouseConnected && input.keyboardConnected ? "Detected" : "Setup required")
             }
             soundPicker
             receiveStatus
-            if let message = client.broadcastStatus?.message {
+            if !cableSharing, let message = client.broadcastStatus?.message {
                 Text(message)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)

@@ -16,6 +16,12 @@ for line in ["CABLE 1", "CABLE SHOWN", "CABLE SHOWN -1", "CABLE SHOWN x", "CABLE
 }
 require(CableControl.answerLine(mine: true, serial: 7) == "CABLE YES 7\n", "Yes answer")
 require(CableControl.answerLine(mine: false, serial: 7) == "CABLE NO 7\n", "No answer")
+require(CableControl.stopLine(serial: 7) == "CABLE STOP 7\n", "Stop sharing")
+require(CableControl.startLine == "CABLE START\n", "Over Cable")
+require(CableControl.parseReady("CABLE READY 1") == true, "iPhone on the cable")
+require(CableControl.parseReady("CABLE READY 0") == false, "no iPhone on the cable")
+require(CableControl.parseReady("CABLE READY 2") == nil, "unknown ready value")
+require(CableControl.parse("CABLE READY 1") == nil, "ready isn't a cable picture")
 
 func decide(captured: Bool, broadcasting: Bool = false, allowed: Bool = false, settled: Bool = true,
             foreground: Bool = true) -> CableControl.Decision {

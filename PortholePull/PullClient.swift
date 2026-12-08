@@ -343,13 +343,22 @@ final class PullClient: ObservableObject {
             guard fileSendPeer?.id != oldValue?.id else { return }
             cableNotice = nil
             cableQuestion = nil
+            // The PC tells a reconnecting app again while the cable is still shared.
+            cableSharing = nil
+            cableReady = false
         }
     }
     @Published private(set) var broadcastStatus: TrustedBroadcastStatus?
     /// The PC asks whether its cable picture is this iPhone's screen
     /// (CableControl). Main thread.
     @Published private(set) var cableQuestion: CableControl.Question?
+    /// The screen is shared through the cable (this iPhone confirmed it). Main thread.
+    @Published private(set) var cableSharing: CableControl.Sharing?
+    /// An iPhone is on the PC's cable and can be shown: Share Screen offers Over Cable. Main thread.
+    @Published private(set) var cableReady = false
     private var cableNotice: CableControl.Notice?
+    /// When sharing through the cable began, kept across reconnects of the app.
+    private var cableStart: (serial: UInt32, pairing: UUID, since: Date)?
     private let cableAllowance = CableAllowance()
     @Published private(set) var sharedPairingReady = false
     /// Saved PCs, in the order they were added, and the selected one's ID.
@@ -1506,6 +1515,29 @@ final class PullClient: ObservableObject {
         }
     }
 
+    /// Over Cable: ask the PC to show the iPhone on its cable. Whether it is
+    /// this iPhone is settled by the cable question once it is shown.
+    func startCableSharing() {
+        guard cableReady, let peer = fileSendPeer else { return }
+        cableReady = false
+        queue.async {
+            guard self.greeted, self.transportPeer?.id == peer.id else { return }
+            self.send(CableControl.startLine)
+        }
+    }
+
+    /// Stop sharing through the cable: the PC drops the cable picture, and
+    /// offers it again.
+    func stopCableSharing() {
+        guard let sharing = cableSharing else { return }
+        cableSharing = nil
+        let line = CableControl.stopLine(serial: sharing.serial)
+        queue.async {
+            guard self.greeted, self.transportPeer?.id == sharing.peerID else { return }
+            self.send(line)
+        }
+    }
+
     /// The person's answer to "Use Mouse and Keyboard Over Cable?".
     func answerCableQuestion(allow: Bool) {
         guard let question = cableQuestion else { return }
@@ -1519,6 +1551,14 @@ final class PullClient: ObservableObject {
     private func sendCableAnswer(mine: Bool, notice: CableControl.Notice) {
         cableNotice = nil
         cableQuestion = nil
+        if mine, let peer = fileSendPeer, peer.id == notice.peerID {
+            let since = cableStart.flatMap { $0.serial == notice.serial && $0.pairing == peer.stableID ? $0.since : nil }
+                ?? Date()
+            cableStart = (notice.serial, peer.stableID, since)
+            cableSharing = CableControl.Sharing(serial: notice.serial, peerID: peer.id, since: since)
+        } else {
+            cableSharing = nil
+        }
         let line = CableControl.answerLine(mine: mine, serial: notice.serial)
         queue.async {
             guard self.greeted, self.transportPeer?.id == notice.peerID else { return }
@@ -2419,6 +2459,13 @@ final class PullClient: ObservableObject {
             answerCheck(line, peer: peer)
             return
         }
+        if let ready = CableControl.parseReady(line) {
+            DispatchQueue.main.async {
+                guard self.fileSendPeer?.id == peer.id else { return }
+                self.cableReady = ready
+            }
+            return
+        }
         if let cable = CableControl.parse(line) {
             DispatchQueue.main.async {
                 guard self.fileSendPeer?.id == peer.id else { return }
@@ -2426,9 +2473,12 @@ final class PullClient: ObservableObject {
                     self.cableNotice = CableControl.Notice(serial: cable.serial, peerID: peer.id)
                     self.cableQuestion = nil
                     self.considerCable(settled: false)
-                } else if self.cableNotice?.serial == cable.serial {
-                    self.cableNotice = nil
-                    self.cableQuestion = nil
+                } else {
+                    if self.cableNotice?.serial == cable.serial {
+                        self.cableNotice = nil
+                        self.cableQuestion = nil
+                    }
+                    if self.cableSharing?.serial == cable.serial { self.cableSharing = nil }
                 }
             }
             return
