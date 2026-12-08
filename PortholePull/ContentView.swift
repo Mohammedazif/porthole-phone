@@ -319,19 +319,19 @@ struct ContentView: View {
                 // The broadcast picker opens once this sheet has gone.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startBroadcast() }
             }
-            Button("Over Cable") { client.startCableSharing() }
+            Button("Over USB") { client.startCableSharing() }
             Button("Cancel", role: .cancel) { }
         }
         .alert("Notice", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
             Button("OK", role: .cancel) { actionError = nil }
         } message: { Text(actionError ?? "") }
         // The buttons answer; dismissing alone never does.
-        .alert("Use Mouse and Keyboard Over Cable?", isPresented: Binding(get: { client.cableQuestion != nil },
+        .alert("Use Mouse and Keyboard Over USB?", isPresented: Binding(get: { client.cableQuestion != nil },
                                                                            set: { _ in })) {
             Button("Don’t Allow", role: .cancel) { client.answerCableQuestion(allow: false) }
             Button("Allow") { client.answerCableQuestion(allow: true) }
         } message: {
-            Text("“\(client.cableQuestion?.pcName ?? "")” is showing this iPhone’s screen through the cable.")
+            Text("“\(client.cableQuestion?.pcName ?? "")” is showing this iPhone’s screen over USB.")
         }
         .alert("Rename PC", isPresented: Binding(get: { renamingPC != nil }, set: { if !$0 { renamingPC = nil } })) {
             TextField("Name", text: $renameDraft)
@@ -865,6 +865,27 @@ struct ContentView: View {
         client.computerName
     }
 
+    /// How the app reaches the selected PC now.
+    private var connectionLabel: String {
+        client.usbRoute && client.wifiRoute ? "Connected via USB and Wi-Fi"
+            : client.connectedViaUSB ? "Connected via USB" : "Connected via Wi-Fi"
+    }
+
+    /// USB | Wi-Fi: which one the connection uses, when both reach the PC.
+    @ViewBuilder private var routePicker: some View {
+        if client.usbRoute && client.wifiRoute {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Connection")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                OliveSegmentedPicker(label: "Connection",
+                                     selection: Binding(get: { client.connectedViaUSB },
+                                                        set: { client.useRoute(usb: $0) }),
+                                     options: [true, false], title: { $0 ? "USB" : "Wi-Fi" })
+            }
+        }
+    }
+
     private func savedPCDetail(_ pc: SavedPC) -> String {
         let state = pc.id == client.selectedPCID && client.linked ? "Connected"
             : pc.uploadGrant != nil ? "Ready for Share › Porthole" : "Connect once to send files from Share"
@@ -893,7 +914,7 @@ struct ContentView: View {
     private func connectedContent(stageHeight: CGFloat, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: compact ? 10 : 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Connected", systemImage: "circle.fill")
+                Label(connectionLabel, systemImage: "circle.fill")
                     .labelStyle(ConnectionStatusLabel())
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(PortholeColors.accent)
@@ -901,6 +922,7 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .id(ConnectionJump.Target.connect)
+            routePicker
 
             if client.receiveProgress != nil || client.widgetReceiveAttention != nil {
                 receiveStatus.id(ConnectionJump.Target.transfer)
@@ -1120,7 +1142,7 @@ struct ContentView: View {
     }
 
     private var broadcastHelp: String {
-        if cableSharing { return "Sharing through the cable." }
+        if cableSharing { return "Sharing over USB." }
         if deliveryStopped { return "Finish in Control Center." }
         if isPortholeBroadcasting { return "View or stop screen sharing." }
         if let status = client.broadcastStatus, status.phase == .failed, let message = status.message { return message }
@@ -1205,7 +1227,7 @@ struct ContentView: View {
             HStack {
                 GlassIconButton(systemImage: "chevron.backward", label: "Back") { hideSharing = true }
                 Spacer()
-                Label(cableSharing ? "Cable" : broadcastLabel,
+                Label(cableSharing ? "USB" : broadcastLabel,
                       systemImage: cableSharing ? "cable.connector"
                           : isLive && !stoppingBroadcast ? "dot.radiowaves.left.and.right" : "clock")
                     .font(.footnote.weight(.semibold))
@@ -1251,7 +1273,7 @@ struct ContentView: View {
             }
             let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
             layout {
-                statCard("Video", cableSharing ? "Cable" : "Up to 30 fps")
+                statCard("Video", cableSharing ? "USB" : "Up to 30 fps")
                 statCard("Sound", shownSoundMode.label)
                 statCard("Input", input.mouseConnected && input.keyboardConnected ? "Detected" : "Setup required")
             }
@@ -1632,7 +1654,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(client.linked || client.savedPC != nil ? deviceTitle : "No PC connected")
                             .font(.headline)
-                        Text(client.linked ? "Connected over Wi-Fi" : "Disconnected")
+                        Text(client.linked ? connectionLabel : "Disconnected")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

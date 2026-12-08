@@ -358,6 +358,19 @@ final class PullClient: ObservableObject {
     @Published private(set) var cableSharing: CableControl.Sharing?
     /// An iPhone is on the PC's cable and can be shown: Share Screen offers Over Cable. Main thread.
     @Published private(set) var cableReady = false
+    /// The connection runs through USB; the ways the app can reach the PC now.
+    @Published private(set) var connectedViaUSB = false
+    @Published private(set) var usbRoute = false
+    @Published private(set) var wifiRoute = false
+    /// Chosen Wi-Fi while USB is there (until unplugged). Main thread.
+    private var preferWiFi = false
+    private var wifiReachable = false
+    private var wifiCheckedAt: Date?
+    private var nextWiFiCheck = Date.distantPast
+    private var sentRoutes: String?
+    private var routeTimer: Timer?
+    /// What Share was last told (CableOnlyHint), and when.
+    private var cableOnlyNoted: (fingerprint: String?, at: Date)?
     private var cableNotice: CableControl.Notice?
     /// When sharing through the cable began, kept across reconnects of the app.
     private var cableStart: (serial: UInt32, pairing: UUID, since: Date)?
@@ -467,13 +480,115 @@ final class PullClient: ObservableObject {
             return NWEndpoint.Port(rawValue: CableControl.filesRelayPort)
         }
         cableTunnel.start()
+        routeTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.updateRoutes()
+        }
+    }
+
+    /// Which ways reach the PC now, shown here and told to the PC (ROUTES).
+    /// Main thread, every 2 s.
+    private func updateRoutes() {
+        let fingerprint = requestedPeer.flatMap { TrustedPeer.normalizeFingerprint($0.fingerprint) }
+        let viaUSB = linked && fingerprint.map { cableTunnel.carries($0) } == true
+        let usb = viaUSB || fingerprint.map { cableTunnel.isAvailable(for: $0) } == true
+        if !usb { preferWiFi = false } // unplugged: USB first again next time
+        // Over USB, a quiet check now and then says whether Wi-Fi reaches the PC too.
+        if viaUSB, foreground, let peer = requestedPeer, Date() >= nextWiFiCheck {
+            nextWiFiCheck = Date().addingTimeInterval(30)
+            checkWiFi(peer)
+        }
+        let wifiFresh = wifiCheckedAt.map { Date().timeIntervalSince($0) < 75 } == true
+        let wifi = linked && (!viaUSB || (wifiReachable && wifiFresh))
+        noteCableOnly(viaUSB && !wifi ? fingerprint : nil)
+        if connectedViaUSB != viaUSB { connectedViaUSB = viaUSB }
+        if usbRoute != (linked && usb) { usbRoute = linked && usb }
+        if wifiRoute != wifi { wifiRoute = wifi }
+        guard linked, let peerID = fileSendPeer?.id else {
+            sentRoutes = nil
+            return
+        }
+        let line = CableControl.routesLine(usb: usb, wifi: wifi)
+        guard line != sentRoutes else { return }
+        queue.async {
+            guard self.greeted, self.transportPeer?.id == peerID else { return }
+            self.send(line)
+            DispatchQueue.main.async { self.sentRoutes = line }
+        }
+    }
+
+    /// Tells Share whether the PC is reachable only over USB: on a change, and
+    /// again each minute while it is.
+    private func noteCableOnly(_ fingerprint: String?) {
+        if let noted = cableOnlyNoted, noted.fingerprint == fingerprint,
+           fingerprint == nil || Date().timeIntervalSince(noted.at) < 60 { return }
+        cableOnlyNoted = (fingerprint, Date())
+        CableOnlyHint.set(fingerprint)
+    }
+
+    /// Whether the PC answers over Wi-Fi: a pinned TLS handshake to it that
+    /// ends before saying hello, so the PC keeps no trace of it.
+    private func checkWiFi(_ peer: TrustedPeer) {
+        let link = TrustedPeerTransport.connection(to: peer, port: 47731, wifiOnly: true)
+        var finished = false
+        let finish: (Bool) -> Void = { reached in
+            guard !finished else { return }
+            finished = true
+            link.stateUpdateHandler = nil
+            link.cancel()
+            DispatchQueue.main.async {
+                self.wifiReachable = reached
+                self.wifiCheckedAt = Date()
+            }
+        }
+        link.stateUpdateHandler = { state in
+            switch state {
+            case .ready: finish(true)
+            case .waiting, .failed, .cancelled: finish(false)
+            default: break
+            }
+        }
+        link.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 5) { finish(false) }
+    }
+
+    /// Moves the connection to USB or to Wi-Fi, when both reach the PC. Main thread.
+    func useRoute(usb: Bool) {
+        guard let peer = requestedPeer, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint) else { return }
+        if usb {
+            preferWiFi = false
+            // Otherwise the PC's next link through the cable brings it over.
+            if !cableTunnel.carries(fingerprint), cableTunnel.isWaiting(for: fingerprint) {
+                cableLinkArrived(fingerprint)
+            }
+            return
+        }
+        guard wifiRoute else { return }
+        preferWiFi = true
+        guard cableTunnel.carries(fingerprint) else { return }
+        DiagnosticLog.note("connection: moving to Wi-Fi")
+        queue.async {
+            guard !self.sendingOriginal, !self.matching, !self.exporting, !self.choicePending else { return }
+            self.resetTransport()
+            DispatchQueue.main.async { self.reconnectNow(peer) }
+        }
+    }
+
+    /// Connects again at once, the way the route now says. Main thread.
+    private func reconnectNow(_ peer: TrustedPeer) {
+        guard requestedPeer?.id == peer.id else { return }
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        setDisconnected()
+        connecting = false
+        reconnectAttempt = 0
+        connectCurrentPeer()
     }
 
     /// The PC on the cable holds a link open: connect through it to the
     /// selected PC, unless the link over Wi-Fi is busy with a transfer (the
     /// link stays for later). Main thread.
     private func cableLinkArrived(_ fingerprint: String) {
-        guard let peer = requestedPeer, TrustedPeer.normalizeFingerprint(peer.fingerprint) == fingerprint,
+        guard !preferWiFi, let peer = requestedPeer, TrustedPeer.normalizeFingerprint(peer.fingerprint) == fingerprint,
               foreground || backgroundAudio?.requested == true,
               !disconnectedByPC, !waitingForOtherIPhone, receiveProgress == nil,
               PairingCredential.load(peer.credentialProfile) != nil else { return }
@@ -481,15 +596,7 @@ final class PullClient: ObservableObject {
             guard !self.cableTunnel.carries(fingerprint), !self.sendingOriginal, !self.matching,
                   !self.exporting, !self.choicePending else { return }
             self.resetTransport()
-            DispatchQueue.main.async {
-                guard self.requestedPeer?.id == peer.id else { return }
-                self.reconnectWork?.cancel()
-                self.reconnectWork = nil
-                self.setDisconnected()
-                self.connecting = false
-                self.reconnectAttempt = 0
-                self.connectCurrentPeer()
-            }
+            DispatchQueue.main.async { self.reconnectNow(peer) }
         }
     }
 
@@ -1830,6 +1937,7 @@ final class PullClient: ObservableObject {
         let token = credentials[reconnectAttempt % credentials.count]
         let recoverAddress = reconnectAttempt <= 1 || reconnectAttempt % 4 == 0
         let peer = requestedPeer.newSession(host: requestedPeer.host)
+        let allowCable = !preferWiFi
         let otherHosts = savedPCRegistry.pc(matching: peer)?.addresses.filter { $0 != peer.host } ?? []
         self.requestedPeer = peer
         reconnectWork?.cancel()
@@ -1851,7 +1959,7 @@ final class PullClient: ObservableObject {
             }
             self.transportPeer = peer
             // Through the cable when the PC has just opened it: no Wi-Fi needed.
-            if savedKey != nil, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint),
+            if allowCable, savedKey != nil, let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint),
                self.cableTunnel.isWaiting(for: fingerprint), let relay = NWEndpoint.Port(rawValue: CableControl.relayPort) {
                 self.cableTunnel.setCarried(fingerprint)
                 DiagnosticLog.note("connection: through the cable")
@@ -1990,6 +2098,8 @@ final class PullClient: ObservableObject {
             }
             self.connecting = false
             self.status = message
+            // Wi-Fi chosen but lost: back to USB, if it's there.
+            if !wasCable { self.preferWiFi = false }
             if retry { self.scheduleReconnect(after: wasCable ? 5 : 0) }
             else { self.backgroundAudio?.setRequested(false) }
         }
@@ -2508,6 +2618,13 @@ final class PullClient: ObservableObject {
         }
         if line.hasPrefix("CHECK? ") {
             answerCheck(line, peer: peer)
+            return
+        }
+        if let usb = CableControl.parseRoute(line) {
+            DispatchQueue.main.async {
+                guard self.fileSendPeer?.id == peer.id else { return }
+                self.useRoute(usb: usb)
+            }
             return
         }
         if let ready = CableControl.parseReady(line) {

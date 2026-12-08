@@ -28,6 +28,8 @@ final class CableTunnel {
     private var waitingRelays: [(inner: NWConnection, pcPort: UInt16)] = []
     private let lock = NSLock()
     private var carriedFingerprint: String?
+    /// The last PC that held a link open, and when.
+    private var seen: (fingerprint: String, at: Date)?
     /// A PC said hello through the cable (its normalized fingerprint). Set
     /// before `start()`; called on the tunnel's queue.
     var onArrival: ((String) -> Void)?
@@ -40,6 +42,16 @@ final class CableTunnel {
     /// Whether a link from the PC with this normalized fingerprint is waiting.
     func isWaiting(for fingerprint: String) -> Bool {
         queue.sync { spare?.fingerprint == fingerprint }
+    }
+
+    /// Whether this PC reaches the app through the cable now: a link waits, or
+    /// one did moments ago (each is used up and the next follows at once).
+    func isAvailable(for fingerprint: String) -> Bool {
+        queue.sync {
+            if spare?.fingerprint == fingerprint { return true }
+            guard let seen, seen.fingerprint == fingerprint else { return false }
+            return Date().timeIntervalSince(seen.at) < 8
+        }
     }
 
     /// The app's session with this PC (normalized fingerprint) runs through
@@ -143,6 +155,7 @@ final class CableTunnel {
     /// A new link from the PC: for an app connection waiting for one, or kept.
     private func offer(_ link: Link) {
         guard let fingerprint = link.fingerprint else { return }
+        seen = (fingerprint, Date())
         if !waitingRelays.isEmpty {
             let relay = waitingRelays.removeFirst()
             join(link, to: relay.inner, pcPort: relay.pcPort)

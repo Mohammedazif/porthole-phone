@@ -63,6 +63,18 @@ enum CableControl {
     /// Which of the PC's services a link through the cable is for.
     static func useLine(_ pcPort: UInt16) -> String { "USE \(pcPort)\n" }
 
+    /// The ways the app can reach the PC now: through USB, over Wi-Fi.
+    static func routesLine(usb: Bool, wifi: Bool) -> String { "ROUTES \(usb ? 1 : 0) \(wifi ? 1 : 0)\n" }
+
+    /// `ROUTE USB|WIFI`: the PC asks the app to move its connection (true: USB).
+    static func parseRoute(_ line: String) -> Bool? {
+        switch line {
+        case "ROUTE USB": return true
+        case "ROUTE WIFI": return false
+        default: return nil
+        }
+    }
+
     /// `PORTHOLE CABLE 1 <fingerprint>`, the PC's first line through the
     /// cable: its normalized certificate fingerprint.
     static func parseHello(_ line: String) -> String? {

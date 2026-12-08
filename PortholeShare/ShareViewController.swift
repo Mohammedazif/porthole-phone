@@ -1233,6 +1233,14 @@ private final class ShareTransfer {
             case .failure(.localNetworkDenied):
                 self.fail("Allow Porthole in Settings › Privacy & Security › Local Network.")
             case .failure(.unavailable):
+                // Only the app can use the USB cable: it continues from here.
+                if CableOnlyHint.isSet(for: peer), let batchID = self.journalBatch?.id,
+                   let next = self.batch.first.map({ self.files[$0].name }) {
+                    DiagnosticLog.note("share sheet: the PC is reachable only over USB; handing the send to Porthole")
+                    self.fail("Open Porthole to send over USB.", retry: false)
+                    Self.postPaused(next, batchID: batchID)
+                    return
+                }
                 self.fail("Could not reach \(peer.name). Keep Porthole running on the PC and connect both devices to the same Wi-Fi network.")
             }
         }
