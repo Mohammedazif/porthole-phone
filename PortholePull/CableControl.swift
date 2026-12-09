@@ -52,6 +52,13 @@ enum CableControl {
     /// Over Cable: show this iPhone's screen through the cable.
     static let startLine = "CABLE START\n"
 
+    /// `HELD?`: the PC wants to know how the phone is held while its cable
+    /// picture is shown, to aim the pointer on it (the USB picture comes with
+    /// no turn reports). The app answers `HELD <n>` (HeldOrientation) on
+    /// each change. An older PC never asks.
+    static let heldQuestion = "HELD?"
+    static func heldLine(_ held: UInt8) -> String { "HELD \(held)\n" }
+
     /// The app's link through the cable (CableTunnel): the PC reaches
     /// `tunnelPort` through the iPhone's USB service; the app's own TLS
     /// connections enter at a relay port for each of the PC's services.

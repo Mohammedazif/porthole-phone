@@ -66,4 +66,9 @@ allowance.allow("ef01")
 allowance.forget("ABCD")
 require(!allowance.allowed("abcd") && allowance.allowed("EF01"), "Forgetting a PC forgets its answer")
 defaults.removePersistentDomain(forName: suite)
+
+// How the phone is held, for the pointer on the USB picture: asked by HELD?.
+require(CableControl.heldQuestion == "HELD?", "Held question")
+require(CableControl.heldLine(3) == "HELD 3\n", "Held line")
+require(CableControl.parse(CableControl.heldQuestion) == nil, "HELD? isn't a cable notice")
 print("Cable control tests passed")

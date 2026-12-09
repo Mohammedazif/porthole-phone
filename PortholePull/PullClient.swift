@@ -345,6 +345,8 @@ final class PullClient: ObservableObject {
             guard fileSendPeer?.id != oldValue?.id else { return }
             cableNotice = nil
             cableQuestion = nil
+            heldWanted = false
+            heldOrientation.stop()
             // The PC tells a reconnecting app again while the cable is still shared.
             cableSharing = nil
             cableReady = false
@@ -358,6 +360,10 @@ final class PullClient: ObservableObject {
     @Published private(set) var cableSharing: CableControl.Sharing?
     /// An iPhone is on the PC's cable and can be shown: Share Screen offers Over Cable. Main thread.
     @Published private(set) var cableReady = false
+    /// The PC asked how the phone is held (HELD?): told while its cable
+    /// picture is shown. Main thread.
+    private var heldWanted = false
+    private let heldOrientation = HeldOrientation()
     /// The connection runs through USB; the ways the app can reach the PC now.
     @Published private(set) var connectedViaUSB = false
     @Published private(set) var usbRoute = false
@@ -1711,6 +1717,19 @@ final class PullClient: ObservableObject {
         }
     }
 
+    /// Tells the PC how the phone is held while its cable picture is shown.
+    /// Main thread.
+    private func startHeldReports(peerID: UUID) {
+        heldOrientation.start { [weak self] held in
+            guard let self, self.fileSendPeer?.id == peerID else { return }
+            let line = CableControl.heldLine(held)
+            self.queue.async {
+                guard self.greeted, self.transportPeer?.id == peerID else { return }
+                self.send(line)
+            }
+        }
+    }
+
     func enteredBackground() {
         foreground = false
         volumeRelay.setForeground(false)
@@ -2635,6 +2654,13 @@ final class PullClient: ObservableObject {
             }
             return
         }
+        if line == CableControl.heldQuestion {
+            DispatchQueue.main.async {
+                guard self.fileSendPeer?.id == peer.id else { return }
+                self.heldWanted = true
+            }
+            return
+        }
         if let cable = CableControl.parse(line) {
             DispatchQueue.main.async {
                 guard self.fileSendPeer?.id == peer.id else { return }
@@ -2642,12 +2668,14 @@ final class PullClient: ObservableObject {
                     self.cableNotice = CableControl.Notice(serial: cable.serial, peerID: peer.id)
                     self.cableQuestion = nil
                     self.considerCable(settled: false)
+                    if self.heldWanted { self.startHeldReports(peerID: peer.id) }
                 } else {
                     if self.cableNotice?.serial == cable.serial {
                         self.cableNotice = nil
                         self.cableQuestion = nil
                     }
                     if self.cableSharing?.serial == cable.serial { self.cableSharing = nil }
+                    self.heldOrientation.stop()
                 }
             }
             return
