@@ -15,6 +15,7 @@ struct OutboundTransferManifest: Codable {
         var generatedName: Bool? = nil
         /// Where the bytes are read from; none means a copy in this batch.
         var source: TransferSource? = nil
+        var sourceIdentity: TransferFileIdentity? = nil
 
         var isStaged: Bool { source?.isStaged ?? true }
     }
@@ -23,10 +24,48 @@ struct OutboundTransferManifest: Codable {
     let destination: TrustedPeer
     var files: [File]
     var version: Int? = nil
+    /// A user pressed Send. Earlier manifests can still be opened for a fresh review.
+    var authorizedAt: Date? = nil
 
     var pendingCount: Int { files.filter { !$0.sent }.count }
     var pendingStagedBytes: Int64 {
         files.filter { !$0.sent && $0.isStaged }.reduce(0) { $0 + $1.bytes }
+    }
+}
+
+struct OutboundTransferReference: Equatable {
+    let batchID: UUID
+    let pairingID: UUID
+    let fingerprint: String
+
+    init(batchID: UUID, destination: TrustedPeer) {
+        self.batchID = batchID
+        pairingID = destination.stableID
+        fingerprint = destination.fingerprint
+    }
+
+    init?(notification: [AnyHashable: Any]) {
+        guard let batch = notification["porthole.send.batch"] as? String, let batchID = UUID(uuidString: batch),
+              let pairing = notification["porthole.send.pairing"] as? String, let pairingID = UUID(uuidString: pairing),
+              let fingerprint = notification["porthole.send.pin"] as? String,
+              TrustedPeer.isChannelTicket(fingerprint) else { return nil }
+        self.batchID = batchID
+        self.pairingID = pairingID
+        self.fingerprint = fingerprint
+    }
+
+    var notification: [String: String] {
+        ["porthole.send.batch": batchID.uuidString, "porthole.send.pairing": pairingID.uuidString,
+         "porthole.send.pin": fingerprint]
+    }
+
+    func belongs(to peer: TrustedPeer) -> Bool {
+        pairingID == peer.stableID && fingerprint == peer.fingerprint
+    }
+
+    func matches(_ manifest: OutboundTransferManifest, requireAuthorization: Bool) -> Bool {
+        batchID == manifest.id && belongs(to: manifest.destination) &&
+            (!requireAuthorization || manifest.authorizedAt != nil)
     }
 }
 
@@ -100,6 +139,7 @@ struct OutboundTransferJournal {
                                                      to: itemURL(named: previous.name, index: index))
                 }
                 previous.source = file.source // read from where it is now
+                previous.sourceIdentity = file.sourceIdentity
                 selection.files[index] = previous
                 selection.version = version
             }

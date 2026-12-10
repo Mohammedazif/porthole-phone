@@ -10,8 +10,10 @@ func testPreferences() {
     defer { defaults.removePersistentDomain(forName: suite) }
 
     let preference = ClipboardSyncPreference(defaults: defaults)
+    require(preference.generation == nil, "A fresh installation must keep clipboard sync disabled.")
+    preference.setEnabled(true)
     let initial = preference.generation!
-    require(preference.allows(initial), "Existing users must retain enabled sync by default.")
+    require(ClipboardSyncPreference(defaults: defaults).generation != nil, "An existing opt-in must survive.")
 
     preference.setEnabled(false)
     require(preference.generation == nil, "Disabled sync must reject new clipboard work.")
@@ -43,6 +45,7 @@ func testQueuedWork() {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let preference = ClipboardSyncPreference(defaults: defaults)
+    preference.setEnabled(true)
     let stale = preference.generation!
     let queue = DispatchQueue(label: "porthole.clipboard-tests")
     let release = DispatchSemaphore(value: 0)

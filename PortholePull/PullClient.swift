@@ -105,6 +105,7 @@ enum PhoneNotice {
         func shouldRemove(_ request: UNNotificationRequest) -> Bool {
             request.content.userInfo["file"] is String || request.identifier.hasPrefix("porthole.drag.")
                 || request.identifier.hasPrefix(SendNotice.key + ".")
+                || request.content.categoryIdentifier == RemoteFileAlerts.category
         }
         center.getPendingNotificationRequests { requests in
             center.removePendingNotificationRequests(withIdentifiers: requests.filter(shouldRemove).map(\.identifier))
@@ -120,10 +121,9 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NoticeDelegate()
     private static var pendingFiles: [ReceivedFileReference] = []
     private static var pendingReceiveDestination: WidgetDestination?
-    private static var pendingSendAction: (action: SendNotice.Action, batchID: UUID?)?
+    private static var pendingSendAction: (action: SendNotice.Action, transfer: OutboundTransferReference?, handoffID: UUID?)?
 
-    static func takeSendAction(canResume: Bool) -> (action: SendNotice.Action, batchID: UUID?)? {
-        guard pendingSendAction?.action != .resume || canResume else { return nil }
+    static func takeSendAction() -> (action: SendNotice.Action, transfer: OutboundTransferReference?, handoffID: UUID?)? {
         defer { pendingSendAction = nil }
         return pendingSendAction
     }
@@ -151,6 +151,7 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let request = response.notification.request
         let payload = request.content.userInfo
+        guard PhoneNotice.enabled else { completionHandler(); return }
         if request.content.categoryIdentifier == RemoteFileAlerts.category,
            request.trigger is UNPushNotificationTrigger,
            [UNNotificationDefaultActionIdentifier, RemoteFileAlerts.accept].contains(response.actionIdentifier),
@@ -163,9 +164,10 @@ final class NoticeDelegate: NSObject, UNUserNotificationCenterDelegate {
         }
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
         if let action = (payload[SendNotice.key] as? String).flatMap(SendNotice.Action.init(rawValue:)) {
-            let batchID = (payload["porthole.send.batch"] as? String).flatMap(UUID.init(uuidString:))
+            let transfer = OutboundTransferReference(notification: payload)
+            let handoffID = (payload["porthole.send.handoffID"] as? String).flatMap(UUID.init(uuidString:))
             DispatchQueue.main.async {
-                Self.pendingSendAction = (action, batchID)
+                Self.pendingSendAction = (action, transfer, handoffID)
                 NotificationCenter.default.post(name: .portholeSendNotice, object: nil)
                 completionHandler()
             }
@@ -196,11 +198,12 @@ final class PullClient: ObservableObject {
     /// The PC's hostname, as advertised on this Wi-Fi.
     @Published private(set) var deviceName = ""
     @Published private(set) var clipStatus = ""
-    @Published private(set) var clipboardSyncEnabled = true
+    @Published private(set) var clipboardSyncEnabled = false
     private let clipboardPreference = ClipboardSyncPreference()
     private var inputPreference = InputControlPreference()
     private var expectedInputReceipt: String?
     private var requestedInputID: String?
+    private var pendingInputRestriction: (peer: TrustedPeer, id: String, timer: DispatchWorkItem)?
     private var inputVerification: InputVerificationAttempt?
     private var inputVerificationTimer: DispatchWorkItem?
     private var expectedClipboardReceipt: String?
@@ -281,7 +284,7 @@ final class PullClient: ObservableObject {
     @Published private(set) var receiveProgress: ReceiveProgress?
     private var readyToPresentReceive: (id: String, since: ContinuousClock.Instant)?
     private var lastReceiveNotice: (time: Date, percent: Int, phase: ReceiveProgress.Phase)?
-    @Published private(set) var choiceIDs: [String] = []
+    @Published private(set) var photoOffer: OriginalPhotoOffer?
     /// Files and copies that moved between this iPhone and the PC, newest first.
     typealias ActivityItem = ActivityRecord
     @Published private(set) var history: [ActivityItem] = []
@@ -304,6 +307,7 @@ final class PullClient: ObservableObject {
     private var historyLoaded = false
     private var historyRecords: [ActivityItem] = []
     private var historyAllowsClipboard = UserDefaults.standard.bool(forKey: "porthole.clipboardHistory")
+    private var clipboardHistoryRequest = UUID()
     private let fileQueue = DispatchQueue(label: "porthole.files")
     private let sessionStartedAt = Date()
     private let fileStorage: ReceivedFileStorage = {
@@ -345,15 +349,11 @@ final class PullClient: ObservableObject {
     @Published private(set) var savedPCs: [SavedPC] = []
     @Published private(set) var selectedPCID: String?
     private var savedPCRegistry = SavedPCRegistry()
-    /// False while the list couldn't be written; the next change tries again.
-    private var savedPCsPersisted = true
-    private static let localSavedPCs = SavedPCStore(directory: FileManager.default
-        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("PortholePairing", isDirectory: true))
     /// In the App Group, so Share › Porthole lists the same PCs. Without it the list
     /// stays in the app, and Share offers only the selected PC as before.
-    private var savedPCStore: SavedPCStore { SavedPCStore.shared() ?? Self.localSavedPCs }
+    private var savedPCStore: SavedPCStore { SavedPCStore.application }
     private let savedPeerKey = "porthole.secure-peer"
+    private let localOnlyPairingsKey = "porthole.local-only-pairings"
     private let lineLimit = 24 * 1024
     private var reconnectAttempt = 0
     private var reconnectWork: DispatchWorkItem?
@@ -367,7 +367,8 @@ final class PullClient: ObservableObject {
         },
         press: { [weak self] louder in self?.sendVolume(louder ? "up" : "down") },
         stuck: { [weak self] in self?.sendVolume("stuck") },
-        note: { [weak self] text in self?.sendVolume("note " + text) })
+        note: { [weak self] text in self?.sendVolume("note " + text) },
+        didRestore: { [weak self] in self?.updateBackgroundConnection() })
     // Main thread copy of volumeReady.
     private var volumeLinkReady = false
     private weak var index: PhotoIndex?
@@ -392,7 +393,7 @@ final class PullClient: ObservableObject {
     private var writingRemote = false
     private var lastRemoteClipboardAt: DispatchTime?
     private var decodingRemoteClipboard = false
-    private var choicePending = false
+    private var pendingPhotoOffer: OriginalPhotoOffer?
     private var pushLeft = 0
     private var pushChunkLeft = 0
     private var chunkedPush = false
@@ -434,6 +435,7 @@ final class PullClient: ObservableObject {
             self.showReceiveProgress(receive)
         }
         loadSavedPCs()
+        publishShareNotificationPreference()
     }
 
     // MARK: Saved PCs
@@ -441,23 +443,11 @@ final class PullClient: ObservableObject {
     /// First launch after the update builds the list from the single saved PC, keeping
     /// its Keychain account, its selection and its pending files.
     private func loadSavedPCs() {
-        let loaded = savedPCStore.load { (self.savedPeer(), TrustedPeerStore.fileShareAuthorization()) }
+        let loaded = savedPCStore.load { (self.legacySavedPeer(), TrustedPeerStore.fileShareAuthorization()) }
         savedPCRegistry = loaded.registry
-        savedPCsPersisted = loaded.persisted
-        if let saved = savedPeer() {
-            var changed = false
-            if savedPCRegistry.pc(matching: saved) == nil {
-                let migrated = SavedPCRegistry.migrated(from: saved, fileShare: TrustedPeerStore.fileShareAuthorization())
-                if let pc = migrated.pcs.first, savedPCRegistry.pcs.count < SavedPCRegistry.limit {
-                    savedPCRegistry.pcs.append(pc)
-                    changed = true
-                }
-            }
-            if savedPCRegistry.selected == nil, let pc = savedPCRegistry.pc(matching: saved) {
-                _ = savedPCRegistry.select(pc.id)
-                changed = true
-            }
-            if changed || !savedPCsPersisted { savedPCsPersisted = savedPCStore.save(savedPCRegistry) }
+        if let failure = loaded.failure {
+            status = failure == .newerVersion ? "Update Porthole to open these Saved PCs."
+                : "Saved PCs couldn’t be loaded or saved. Your previous list was kept."
         }
         publishSavedPCs()
     }
@@ -468,10 +458,17 @@ final class PullClient: ObservableObject {
     }
 
     /// Main thread.
-    private func changeSavedPCs(_ change: (inout SavedPCRegistry) -> Void) {
-        change(&savedPCRegistry)
-        savedPCsPersisted = savedPCStore.save(savedPCRegistry)
+    @discardableResult
+    private func changeSavedPCs(_ change: (inout SavedPCRegistry) -> Void) -> Bool {
+        guard let registry = savedPCStore.update(missingRegistry: {
+            SavedPCRegistry.migrated(from: self.legacySavedPeer(), fileShare: TrustedPeerStore.fileShareAuthorization())
+        }, change) else {
+            status = "Saved PCs couldn’t be updated. Your previous list was kept."
+            return false
+        }
+        savedPCRegistry = registry
         publishSavedPCs()
+        return true
     }
 
     func savedPCName(_ pc: SavedPC) -> String { savedPCRegistry.displayName(of: pc) }
@@ -488,28 +485,42 @@ final class PullClient: ObservableObject {
     /// verification, and connects to it. Files to other PCs are unaffected.
     func selectPC(_ id: String) {
         guard let pc = savedPCRegistry.pc(id) else { return }
+        if case .failure = savedPCStore.contents() {
+            status = "Saved PCs is unavailable. Open it with a compatible Porthole version."
+            return
+        }
         let identity = pc.peer
+        guard !TrustedPeerStore.isRevoked(identity, in: savedPCStore.directory) else {
+            status = "This pairing was revoked. Forget it and pair again to use \(pc.name)."
+            return
+        }
         if let current = requestedPeer ?? savedPeer(), current.samePairing(as: identity) {
-            changeSavedPCs { _ = $0.select(id) }
+            guard changeSavedPCs({ _ = $0.select(id) }), selectedPCID == id else { return }
             if !linked { connectSavedPC() }
             return
         }
         guard let data = try? JSONEncoder().encode(identity),
-              PairingCredential.load(identity.credentialProfile) != nil,
-              PairingCredential.save(String(decoding: data, as: UTF8.self), for: savedPeerKey) else {
+              PairingCredential.load(identity.credentialProfile) != nil else {
             status = "Pair \(pc.name) again with its secure QR code."
             return
         }
+        guard canInvalidateSharedAccess(for: requestedPeer ?? savedPeer()), TrustedPeerStore.clear() else {
+            status = "Couldn’t close the previous PC’s shared access. Try switching again."
+            return
+        }
+        guard changeSavedPCs({ _ = $0.select(id) }), selectedPCID == id else {
+            if let fileSendPeer { publishSharedPeer(fileSendPeer) }
+            return
+        }
+        _ = PairingCredential.save(String(decoding: data, as: UTF8.self), for: savedPeerKey)
         UserDefaults.standard.set(data, forKey: savedPeerKey)
         // The PC connected now loses this iPhone's screen, clipboard and controls.
         reconnectWork?.cancel()
         reconnectWork = nil
         connecting = false
         setDisconnected()
-        TrustedPeerStore.clear()
         broadcastStatus = nil
         queue.async { self.resetTransport() }
-        changeSavedPCs { _ = $0.select(id) }
         requestedPeer = identity
         address = identity.host
         reconnectAttempt = 0
@@ -517,33 +528,26 @@ final class PullClient: ObservableObject {
     }
 
     func renamePC(_ id: String, to name: String) -> Bool {
-        guard savedPCRegistry.pc(id) != nil else { return false }
+        guard savedPCRegistry.pc(id) != nil else {
+            status = "This PC is no longer in Saved PCs."
+            return false
+        }
         var renamed = false
-        changeSavedPCs { renamed = $0.rename(id, to: name) }
+        guard changeSavedPCs({ renamed = $0.rename(id, to: name) }) else { return false }
+        if !renamed { status = "Use one line of up to \(SavedPCRegistry.nameLimit) characters." }
         if renamed, id == savedPCRegistry.selected, linked, let pc = savedPCRegistry.pc(id) { deviceName = pc.name }
         return renamed
     }
 
     /// Forgets one saved PC: its pairing, Keychain credential, upload grant and
     /// pending files here. The PC is asked to forget this iPhone too.
-    func forgetPC(_ id: String) {
-        guard let pc = savedPCRegistry.pc(id) else { return }
-        let identity = pc.peer
-        if let destination = pc.uploadDestination ?? TrustedPeerStore.load().flatMap({ current in
-            current.samePairing(as: identity) ? TrustedPeerStore.fileSharePeer(matching: current) : nil
-        }) {
-            PairingRevocation.send(to: destination)
+    @discardableResult
+    func forgetPC(_ id: String) -> Bool {
+        guard let pc = savedPCRegistry.pc(id) else {
+            status = "This PC is no longer in Saved PCs."
+            return false
         }
-        let active = [requestedPeer, savedPeer()].compactMap { $0 }.contains { $0.samePairing(as: identity) }
-        changeSavedPCs { _ = $0.forget(id) }
-        ShareRecipientSuggestions.forget(identity)
-        if active {
-            forgetActivePC()
-        } else {
-            fileQueue.async { Self.discardPendingSends(for: identity) }
-            PairingCredential.remove(identity.credentialProfile)
-            PendingPairing.clear(for: identity)
-        }
+        return forgetPairing(pc.peer, savedID: id, grant: pc.uploadDestination)
     }
 
     /// Lock Screen and Dynamic Island progress, with iOS's stop button,
@@ -552,9 +556,9 @@ final class PullClient: ObservableObject {
         guard readyToPresentReceive?.id == receive.transferID, receive.phase.inProgress,
               UIApplication.shared.applicationState == .active, !BackgroundSend.receiving.isRunning else { return }
         clearReceiveNotice()
-        BackgroundSend.receiving.begin(title: "Receiving from \(receive.from)", name: receive.name,
+        BackgroundSend.receiving.begin(transferID: receive.transferID,
                                        fraction: receive.fraction, amount: receive.phase == .saving ? "Saving" : receive.amount) { [weak self] byPerson in
-            if byPerson { self?.cancelReceive() }
+            if byPerson { self?.cancelReceive(expectedID: receive.transferID) }
         }
     }
 
@@ -589,13 +593,14 @@ final class PullClient: ObservableObject {
 
     /// Stops the file arriving from the PC. Cancelled means gone: what
     /// arrived is deleted once the PC confirms, and nothing continues it.
-    func cancelReceive() {
+    func cancelReceive(expectedID: String? = nil) {
         queue.async {
-            guard let transfer = self.pushTransfer, self.incomingOperation != nil, !self.pushStopping else { return }
+            guard let transfer = self.pushTransfer, self.incomingOperation != nil, !self.pushStopping,
+                  expectedID == nil || expectedID == transfer.id else { return }
             self.pushStopping = true
             self.pushCancellation?.cancel()
             self.send("STOP \(transfer.id)\n")
-            BackgroundSend.receiving.finish(success: false)
+            BackgroundSend.receiving.finish(transferID: transfer.id, success: false)
             DispatchQueue.main.async {
                 if self.receiveProgress?.transferID == transfer.id { self.setReceiveProgress(nil) }
             }
@@ -689,9 +694,27 @@ final class PullClient: ObservableObject {
 
     private func sendInputPreferences(restricting: Bool = false) {
         inputSettingsApplied = false
-        guard let peer = fileSendPeer, inputControlSupported else { return }
+        guard let peer = fileSendPeer, inputControlSupported else {
+            if restricting, let peer = requestedPeer ?? savedPeer() { stopBroadcastForInputRestriction(peer) }
+            return
+        }
         let update = inputPreference.update(verificationAvailable: inputVerificationSupported)
         requestedInputID = update.id
+        if (restricting || TrustedPeerStore.broadcastInputRestriction(for: peer) != nil),
+           TrustedPeerStore.load()?.samePairing(as: peer) == true {
+            pendingInputRestriction?.timer.cancel()
+            if TrustedPeerStore.armBroadcastInputRestriction(peer: peer, commandID: update.id,
+                                                             deadline: Date().addingTimeInterval(1)) {
+                let timeout = DispatchWorkItem { [weak self] in
+                    guard let self, self.pendingInputRestriction?.id == update.id else { return }
+                    self.stopBroadcastForInputRestriction(peer)
+                }
+                pendingInputRestriction = (peer, update.id, timeout)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: timeout)
+            } else {
+                stopBroadcastForInputRestriction(peer)
+            }
+        }
         queue.async {
             guard self.greeted, self.transportPeer?.id == peer.id else { return }
             if restricting, self.sendingOriginal {
@@ -704,6 +727,18 @@ final class PullClient: ObservableObject {
                 guard let self, self.expectedInputReceipt == update.receipt else { return }
                 self.inputReceiptTimer = self.receiptTimeout(for: peer, message: "The PC did not confirm mouse and keyboard preferences.")
             }
+        }
+    }
+
+    private func stopBroadcastForInputRestriction(_ peer: TrustedPeer) {
+        pendingInputRestriction?.timer.cancel()
+        pendingInputRestriction = nil
+        guard TrustedPeerStore.load()?.samePairing(as: peer) == true else { return }
+        if !TrustedPeerStore.requestBroadcastStop(peer: peer) {
+            if !TrustedPeerStore.clear() {
+                status = "Couldn’t stop shared input from Porthole. Stop Screen Broadcast on your iPhone."
+            }
+            sharedPairingReady = false
         }
     }
 
@@ -834,23 +869,47 @@ final class PullClient: ObservableObject {
         return true
     }
 
-    /// The user picked one of two similar photos, or neither.
-    func pickChoice(_ id: String?) {
+    /// The user confirmed one candidate from the offered request, or canceled.
+    func pickChoice(_ id: String?, offerID: UUID) {
         queue.async {
-            guard self.choicePending else { return }
-            self.choiceTimer?.cancel()
-            self.choicePending = false
-            DispatchQueue.main.async {
-                self.choiceIDs = []
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.drag.choose"])
-            }
-            guard let id,
-                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+            guard let offer = self.pendingPhotoOffer, offer.id == offerID,
+                  let peer = self.transportPeer, peer.id == offer.peer.id, self.pairingCommitted else { return }
+            self.clearPhotoOffer()
+            guard let id else {
                 self.send("MISS\n")
-                DispatchQueue.main.async { self.status = "No file sent" }
+                DispatchQueue.main.async {
+                    if self.fileSendPeer?.id == peer.id { self.status = "No file sent" }
+                }
                 return
             }
-            self.export(asset, approved: true)
+            guard offer.permits(id, offerID: offerID, transportID: peer.id, screenID: self.liveScreen(for: peer)) else {
+                self.send("MISS confirmation-expired\n")
+                DispatchQueue.main.async {
+                    if self.fileSendPeer?.id == peer.id { self.status = "The original transfer request expired." }
+                }
+                return
+            }
+            self.export(id, approved: offer)
+        }
+    }
+
+    private func liveScreen(for peer: TrustedPeer) -> UUID? {
+        guard !TrustedPeerStore.shouldStopBroadcast(peer: peer) else { return nil }
+        return TrustedPeerStore.broadcastStatus()?.liveSession(for: peer)
+    }
+
+    /// Companion queue. Clear only the matching sheet across the queue handoff.
+    private func clearPhotoOffer() {
+        choiceTimer?.cancel()
+        choiceTimer = nil
+        guard let offer = pendingPhotoOffer else { return }
+        pendingPhotoOffer = nil
+        DispatchQueue.main.async {
+            guard self.photoOffer?.id == offer.id else { return }
+            self.photoOffer = nil
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: ["porthole.drag.choose"])
+            center.removeDeliveredNotifications(withIdentifiers: ["porthole.drag.choose"])
         }
     }
 
@@ -928,22 +987,35 @@ final class PullClient: ObservableObject {
     }
 
     func setClipboardHistoryEnabled(_ enabled: Bool) {
-        clipboardHistoryEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "porthole.clipboardHistory")
+        let request = UUID()
+        clipboardHistoryRequest = request
+        if !enabled {
+            clipboardHistoryEnabled = false
+            UserDefaults.standard.set(false, forKey: "porthole.clipboardHistory")
+            history.removeAll { !$0.isFile }
+        }
         historyQueue.async {
-            self.historyAllowsClipboard = enabled
-            if !enabled { self.loadAndTrimHistory(force: true) }
+            self.historyAllowsClipboard = false
+            guard self.loadAndTrimHistory(force: true), enabled else { return }
+            self.historyAllowsClipboard = true
+            DispatchQueue.main.async {
+                guard self.clipboardHistoryRequest == request else { return }
+                self.clipboardHistoryEnabled = true
+                UserDefaults.standard.set(true, forKey: "porthole.clipboardHistory")
+            }
         }
     }
 
     func sendActivity(_ item: ActivityItem) {
-        guard canSendClipboard(), let peer = fileSendPeer, let revision = clipboardPreference.generation else { return }
+        guard clipboardHistoryEnabled, history.contains(where: { $0.id == item.id }),
+              canSendClipboard(), let peer = fileSendPeer, let revision = clipboardPreference.generation else { return }
         if let text = item.clipboardText { deliverText(text) }
         else if let url = clipboardPreviewURL(item) {
             clipboardImageQueue.async {
                 guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 8 * 1024 * 1024 else { return }
                 DispatchQueue.main.async {
-                    guard self.fileSendPeer?.id == peer.id, self.clipboardPreference.allows(revision) else { return }
+                    guard self.clipboardHistoryEnabled, self.history.contains(where: { $0.id == item.id }),
+                          self.fileSendPeer?.id == peer.id, self.clipboardPreference.allows(revision) else { return }
                     self.queueClip(kind: "P", data: data)
                     self.clipStatus = "Image queued for transfer."
                 }
@@ -999,7 +1071,8 @@ final class PullClient: ObservableObject {
         DispatchQueue.main.async { self.activityMessage = message }
     }
 
-    private func loadAndTrimHistory(force: Bool = false) {
+    @discardableResult
+    private func loadAndTrimHistory(force: Bool = false) -> Bool {
         do {
             if !historyLoaded {
                 historyRecords = try historyStore.load()
@@ -1009,7 +1082,11 @@ final class PullClient: ObservableObject {
             historyRecords = force || kept != historyRecords ? try historyStore.save(kept) : kept
             ActivityThumbs.prune(keeping: Set(historyRecords.map(\.id)))
             publishHistory()
-        } catch { reportHistory("Saved activity could not be updated. Existing received files are unchanged.") }
+            return true
+        } catch {
+            reportHistory("Saved activity couldn’t be updated. Try changing the clipboard history setting again.")
+            return false
+        }
     }
 
     private func loadHistory() { historyQueue.async { self.loadAndTrimHistory() } }
@@ -1218,15 +1295,17 @@ final class PullClient: ObservableObject {
     }
 
     func canCopy(_ item: ActivityItem) -> Bool {
-        item.clipboardText != nil || item.clipboardImage.flatMap(historyStore.clipboardImageURL) != nil
+        guard clipboardHistoryEnabled, history.contains(where: { $0.id == item.id }) else { return false }
+        return item.clipboardText != nil || item.clipboardImage.flatMap(historyStore.clipboardImageURL) != nil
     }
 
     func clipboardPreviewURL(_ item: ActivityItem) -> URL? {
-        item.clipboardImage.flatMap(historyStore.clipboardImageURL)
+        guard clipboardHistoryEnabled, history.contains(where: { $0.id == item.id }) else { return nil }
+        return item.clipboardImage.flatMap(historyStore.clipboardImageURL)
     }
 
     func copyActivity(_ item: ActivityItem, completion: @escaping (Bool) -> Void) {
-        guard clipboardHistoryEnabled else {
+        guard clipboardHistoryEnabled, history.contains(where: { $0.id == item.id }) else {
             activityMessage = "Clipboard history is disabled."
             completion(false)
             return
@@ -1283,6 +1362,22 @@ final class PullClient: ObservableObject {
 
     private func publishSharedPeer(_ peer: TrustedPeer) {
         sharedPairingReady = TrustedPeerStore.save(peer) && TrustedPeerStore.load() == peer
+        if sharedPairingReady { markLocalOnly(peer, enabled: false) }
+    }
+
+    /// A pairing made without an App Group never issued extension authority.
+    /// Losing a previously available container does not prove that its grants are gone.
+    private func canInvalidateSharedAccess(for peer: TrustedPeer?) -> Bool {
+        guard let peer else { return true }
+        return TrustedPeerStore.available
+            || UserDefaults.standard.stringArray(forKey: localOnlyPairingsKey)?.contains(peer.credentialProfile) == true
+    }
+
+    private func markLocalOnly(_ peer: TrustedPeer, enabled: Bool) {
+        var local = Set(UserDefaults.standard.stringArray(forKey: localOnlyPairingsKey) ?? [])
+        if enabled { local.insert(peer.credentialProfile) }
+        else { local.remove(peer.credentialProfile) }
+        UserDefaults.standard.set(Array(local), forKey: localOnlyPairingsKey)
     }
 
     func refreshNotificationPermission(promptIfNeeded: Bool = false) {
@@ -1301,6 +1396,7 @@ final class PullClient: ObservableObject {
     func setFileNotificationsEnabled(_ enabled: Bool) {
         fileNotificationsEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: PhoneNotice.enabledKey)
+        publishShareNotificationPreference()
         if enabled {
             if notificationAuthorization == .notDetermined {
                 requestNotificationPermission()
@@ -1312,6 +1408,12 @@ final class PullClient: ObservableObject {
             PhoneNotice.removePreviousFileAlerts()
             publishRemotePushAddress()
         }
+    }
+
+    private func publishShareNotificationPreference() {
+        guard let container = PortholeAppGroup.containerURL else { return }
+        do { try FileNotificationPreference.save(fileNotificationsEnabled, in: container) }
+        catch { status = "Couldn’t update the Share notification setting. Try again in Settings." }
     }
 
     func publishRemotePushAddress() {
@@ -1376,6 +1478,7 @@ final class PullClient: ObservableObject {
                       path: String? = nil, receivedFile: ReceivedFileReference? = nil,
                       clipboardText: String? = nil, clipboardImage: Data? = nil, bytes: Int64? = nil, pc: String? = nil) {
         DispatchQueue.main.async {
+            guard file || self.clipboardHistoryEnabled else { return }
             let shown = detail.replacingOccurrences(of: "the PC", with: self.computerName)
             self.historyQueue.async {
                 guard file || self.historyAllowsClipboard else { return }
@@ -1476,7 +1579,8 @@ final class PullClient: ObservableObject {
             volumeRelay.start()  // keeps running in the foreground too, while linked
         } else {
             backgroundAudio?.setRequested(false)
-            if linked { volumeRelay.start() } else { volumeRelay.stop() }
+            if linked || (foreground && volumeRelay.needsRestoration) { volumeRelay.start() }
+            else { volumeRelay.stop() }
             if !foreground {
                 reconnectWork?.cancel()
                 reconnectWork = nil
@@ -1495,49 +1599,79 @@ final class PullClient: ObservableObject {
     }
 
     /// Forget PC for the selected PC.
-    func forgetPC() {
-        if let saved = requestedPeer ?? savedPeer(), let pc = savedPCRegistry.pc(matching: saved) {
-            forgetPC(pc.id)
-        } else {
-            forgetActivePC()
+    @discardableResult
+    func forgetPC() -> Bool {
+        guard let peer = requestedPeer ?? savedPeer() ?? PendingPairing.load()?.peer else {
+            status = "There is no PC to forget."
+            return false
         }
+        if let pc = savedPCRegistry.pc(matching: peer) { return forgetPC(pc.id) }
+        return forgetPairing(peer, savedID: nil, grant: nil)
     }
 
-    private func forgetActivePC() {
-        var forgotten = Set<String>()
-        for peer in [requestedPeer, savedPeer(), PendingPairing.load()?.peer].compactMap({ $0 })
-            where forgotten.insert(peer.credentialProfile).inserted {
-            fileQueue.async { Self.discardPendingSends(for: peer) }
-            PairingCredential.remove(peer.credentialProfile)
-            PendingPairing.clear(for: peer)
+    private func forgetPairing(_ peer: TrustedPeer, savedID: String?, grant: TrustedPeer?) -> Bool {
+        if savedID != nil, case .failure = savedPCStore.contents() {
+            status = "Saved PCs is unavailable. Open it with a compatible Porthole version."
+            return false
         }
-        PairingCredential.remove(savedPeerKey)
-        requestedPeer = nil
-        backgroundAudio?.setRequested(false)
-        reconnectWork?.cancel()
-        reconnectWork = nil
-        connecting = false
-        setDisconnected()
-        TrustedPeerStore.clear()
-        queue.async { self.resetTransport() }
-        address = ""
-        UserDefaults.standard.removeObject(forKey: savedPeerKey)
-        UserDefaults.standard.removeObject(forKey: "porthole.host")
-        UserDefaults.standard.removeObject(forKey: "porthole.code")
-        UserDefaults.standard.removeObject(forKey: "porthole.device")
+        guard canInvalidateSharedAccess(for: peer) else {
+            status = "Restore Porthole’s shared access before forgetting \(peer.name). Its extension grants could not be checked."
+            return false
+        }
+        let isSelected = savedPeer()?.samePairing(as: peer) == true
+        let wasRequested = requestedPeer.map { $0.samePairing(as: peer) } ?? isSelected
+        let previousAuthority = TrustedPeerStore.load()
+        let destination = TrustedPeerStore.fileSharePeer(matching: peer) ?? grant
+        guard TrustedPeerStore.revoke(peer, in: savedPCStore.directory) else {
+            status = "Couldn’t revoke \(peer.name)’s access on this iPhone. Try again."
+            return false
+        }
+
+        if previousAuthority?.samePairing(as: peer) == true { TrustedPeerStore.clear() }
+        if let destination { PairingRevocation.send(to: destination) }
+        fileQueue.async { Self.discardPendingSends(for: peer) }
+        ShareRecipientSuggestions.forget(peer)
+        markLocalOnly(peer, enabled: false)
+        PairingCredential.remove(peer.credentialProfile)
+        PendingPairing.clear(for: peer)
+
+        if isSelected || legacySavedPeer(requireAuthorization: false)?.samePairing(as: peer) == true {
+            PairingCredential.remove(savedPeerKey)
+            UserDefaults.standard.removeObject(forKey: savedPeerKey)
+            UserDefaults.standard.removeObject(forKey: "porthole.host")
+            UserDefaults.standard.removeObject(forKey: "porthole.code")
+            UserDefaults.standard.removeObject(forKey: "porthole.device")
+        }
+        if wasRequested {
+            requestedPeer = nil
+            backgroundAudio?.setRequested(false)
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            connecting = false
+            setDisconnected()
+            broadcastStatus = nil
+            queue.async { self.resetTransport() }
+            address = ""
+        }
+        if let savedID, !changeSavedPCs({ _ = $0.forget(savedID) }) {
+            status = "\(peer.name)’s access was revoked. Try Forget again to remove its saved entry."
+            return false
+        }
         publishWidgetPairing()
         status = ""
+        return true
     }
 
     private func setDisconnected() {
-        DiagnosticLog.setSink(nil)
+        if let restriction = pendingInputRestriction { stopBroadcastForInputRestriction(restriction.peer) }
         fileSendPeer = nil
         linked = false
         inputControlSupported = false
         inputSettingsApplied = false
         inputVerificationSupported = false
         endInputVerification(.required)
-        choiceIDs = []
+        photoOffer = nil
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.drag.choose"])
         deviceName = ""
         clipStatus = ""
         clipboardLinkReady = false
@@ -1563,7 +1697,7 @@ final class PullClient: ObservableObject {
         clearOriginalDownload()
         originalBodyQueued = false
         originalEarlyReceipt = nil
-        choiceTimer?.cancel()
+        clearPhotoOffer()
         matchCancellation?.cancel()
         matchCancellation = nil
         expectedClipboardReceipt = nil
@@ -1584,7 +1718,6 @@ final class PullClient: ObservableObject {
         acceptedClipboardGeneration = nil
         pendingData = nil
         pendingClipboardGeneration = nil
-        choicePending = false
         matching = false
         exporting = false
         buffer.removeAll()
@@ -1601,6 +1734,10 @@ final class PullClient: ObservableObject {
     /// The UI uses local pairing drafts. Reconnects only use a previously verified identity.
     @discardableResult
     func connect(address rawAddress: String, code rawCode: String, fingerprint rawFingerprint: String? = nil) -> Bool {
+        if case .failure = savedPCStore.contents() {
+            status = "Saved PCs is unavailable. Open it with a compatible Porthole version before pairing another PC."
+            return false
+        }
         let token = rawCode.filter { !$0.isWhitespace }.uppercased()
         let fingerprint = rawFingerprint.flatMap(TrustedPeer.normalizeFingerprint)
         guard let host = TrustedPeer.pairingHost(rawAddress), token.utf8.count == 8,
@@ -1621,7 +1758,11 @@ final class PullClient: ObservableObject {
         let previous = requestedPeer ?? savedPeer()
         if previous != nil {
             // An explicit pairing replaces any active extension authorization.
-            TrustedPeerStore.clear()
+            guard canInvalidateSharedAccess(for: previous), TrustedPeerStore.clear() else {
+                PendingPairing.clear(for: peer)
+                status = "Couldn’t close the previous PC’s shared access. Try pairing again."
+                return false
+            }
             broadcastStatus = nil
         }
         requestedPeer = peer
@@ -1653,6 +1794,10 @@ final class PullClient: ObservableObject {
 
     private func connectCurrentPeer() {
         guard !connecting, let requestedPeer else { return }
+        guard !TrustedPeerStore.isRevoked(requestedPeer, in: savedPCStore.directory) else {
+            status = "This pairing was revoked. Pair this PC again with its secure QR code."
+            return
+        }
         let profile = requestedPeer.credentialProfile
         let savedKey = PairingCredential.load(profile)
         if !foreground && (backgroundAudio?.requested != true || savedKey == nil) {
@@ -1737,9 +1882,18 @@ final class PullClient: ObservableObject {
     }
 
     private func savedPeer() -> TrustedPeer? {
+        if let selected = savedPCRegistry.selectedPC?.peer {
+            return TrustedPeerStore.isRevoked(selected, in: savedPCStore.directory) ? nil : selected
+        }
+        return legacySavedPeer()
+    }
+
+    private func legacySavedPeer(requireAuthorization: Bool = true) -> TrustedPeer? {
         let stored = PairingCredential.load(savedPeerKey).map { Data($0.utf8) }
         guard let data = stored ?? UserDefaults.standard.data(forKey: savedPeerKey) else { return nil }
         guard let peer = try? JSONDecoder().decode(TrustedPeer.self, from: data) else { return nil }
+        if !requireAuthorization { return peer }
+        guard !TrustedPeerStore.isRevoked(peer, in: savedPCStore.directory) else { return nil }
         guard peer.pairingID == nil else { return peer }
         let upgraded = peer.remembered
         let oldProfile = "\(peer.host)/\(peer.fingerprint)"
@@ -2070,15 +2224,6 @@ final class PullClient: ObservableObject {
         // The tag goes first, so a new pairing (PAIR follows RESUME 2) can replace
         // this iPhone's earlier one on the PC.
         send(DeviceTag.line(for: verified) + WiFiAddress.line() + "RESUME?\n")
-        // Lines for the PC's log: what happened on this iPhone.
-        DiagnosticLog.setSink { [weak self] line in
-            self?.queue.async {
-                guard let self, self.greeted, !self.sendingOriginal else { return }
-                self.send("LOG \(line)\n")
-            }
-        }
-        let kept = DiagnosticLog.takeKept()
-        for line in kept.suffix(40) where !sendingOriginal { send("LOG \(line)\n") }
         DiagnosticLog.note("Porthole \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?")), bundle \(Bundle.main.bundleIdentifier ?? "?"), iOS \(UIDevice.current.systemVersion)")
         if !enrolling { completePairing(verified) }
         return true
@@ -2091,8 +2236,10 @@ final class PullClient: ObservableObject {
         handshakeTimer?.cancel()
         let remembered = peer.remembered
         DispatchQueue.main.async {
-            guard self.requestedPeer?.id == peer.id else { return }
+            guard self.requestedPeer?.id == peer.id,
+                  !TrustedPeerStore.isRevoked(peer, in: self.savedPCStore.directory) else { return }
             let previous = self.savedPeer()
+            let newlySaved = PairingCredential.load(peer.credentialProfile) == nil
             guard let data = try? JSONEncoder().encode(remembered),
                   PairingCredential.save(key, for: peer.credentialProfile),
                   PairingCredential.save(String(decoding: data, as: UTF8.self), for: self.savedPeerKey) else {
@@ -2102,6 +2249,7 @@ final class PullClient: ObservableObject {
                 }
                 return
             }
+            if newlySaved, !TrustedPeerStore.available { self.markLocalOnly(peer, enabled: true) }
             UserDefaults.standard.set(data, forKey: self.savedPeerKey)
             PendingPairing.clear(for: peer)
             // Saved PCs keep their pairing when this iPhone pairs with another PC;
@@ -2113,13 +2261,14 @@ final class PullClient: ObservableObject {
             }
             var saved = false
             let earlier = self.savedPCRegistry.earlierPairings(of: peer).map(\.peer)
-            self.changeSavedPCs { registry in
+            let registryUpdated = self.changeSavedPCs { registry in
                 saved = registry.remember(peer)
                 if saved { _ = registry.select(peer.credentialProfile) }
             }
             // Paired with a saved PC again: the new pairing took the earlier one's
             // place in Saved PCs, so its credential and queued files go.
-            for old in earlier where saved && self.savedPCRegistry.pc(matching: old) == nil {
+            for old in earlier where registryUpdated && saved && self.savedPCRegistry.pc(matching: old) == nil {
+                TrustedPeerStore.revoke(old, in: self.savedPCStore.directory)
                 self.fileQueue.async { Self.discardPendingSends(for: old) }
                 PairingCredential.remove(old.credentialProfile)
                 PendingPairing.clear(for: old)
@@ -2134,7 +2283,8 @@ final class PullClient: ObservableObject {
             self.address = peer.host
             self.linked = true
             self.status = "Connected securely to \(shownName)."
-            if !saved { self.status += " Saved PCs is full: forget a PC to keep this one in the list." }
+            if !registryUpdated { self.status += " The Saved PCs list couldn’t be updated." }
+            else if !saved { self.status += " Saved PCs is full: forget a PC to keep this one in the list." }
             self.updateBackgroundConnection()
             self.publishSharedPeer(peer)
             self.publishWidgetPairing()
@@ -2289,6 +2439,11 @@ final class PullClient: ObservableObject {
             let id = line.split(separator: " ")[2]
             DispatchQueue.main.async {
                 guard self.fileSendPeer?.id == peer.id, self.requestedInputID == String(id) else { return }
+                if let pending = self.pendingInputRestriction, pending.id == String(id) {
+                    pending.timer.cancel()
+                    self.pendingInputRestriction = nil
+                }
+                TrustedPeerStore.acknowledgeBroadcastInputRestriction(peer: peer, commandID: String(id))
                 self.inputSettingsApplied = true
             }
             return
@@ -2350,23 +2505,20 @@ final class PullClient: ObservableObject {
         }
         if line == "CANCEL PULL" {
             // The desktop drains and rejects any FILE2 body already in flight.
-            guard !sendingOriginal, originalReceipt == nil, matching || choicePending || exporting else { return }
+            guard !sendingOriginal, originalReceipt == nil, matching || pendingPhotoOffer != nil || exporting else { return }
             matchCancellation?.cancel()
             matchCancellation = nil
-            choiceTimer?.cancel()
+            clearPhotoOffer()
             originalTimer?.cancel()
             clearOriginalDownload()
             matching = false
-            choicePending = false
             exporting = false
             send("MISS cancelled\n")
-            DispatchQueue.main.async {
-                if self.fileSendPeer?.id == peer.id { self.choiceIDs = [] }
-            }
             return
         }
         guard greeted, line.hasPrefix("PULL ") else { return }
-        guard !matching, !exporting, !choicePending else { return }
+        guard pairingCommitted, !matching, !exporting, !sendingOriginal, originalReceipt == nil,
+              pendingPhotoOffer == nil else { return }
         let parts = line.split(separator: " ")
         guard (3...6).contains(parts.count), let hash = UInt64(parts[1], radix: 16),
               let aspect = Double(parts[2]), aspect.isFinite, (0.05...20).contains(aspect) else {
@@ -2424,6 +2576,7 @@ final class PullClient: ObservableObject {
                                detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer) {
         matching = true
         let cancellation = CancellationFlag()
+        let screenSession = liveScreen(for: peer)
         matchCancellation = cancellation
         DispatchQueue.main.async {
             guard !cancellation.cancelled else { return }
@@ -2431,16 +2584,13 @@ final class PullClient: ObservableObject {
             case .ready:
                 if self.fileSendPeer?.id == peer.id { self.status = "Identifying photo or video" }
                 self.runPhotoMatch(index: index, hash: hash, aspect: aspect, thumb: thumb,
-                                   detail: detail, screen: screen, peer: peer, cancellation: cancellation)
+                                   detail: detail, screen: screen, peer: peer, screenSession: screenSession,
+                                   cancellation: cancellation)
                 return
             case .preparing:
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-library-preparing",
                                             message: "Preparing your photo library for drag and drop. Try again shortly.")
             case .accessRequired:
-                if index.authorizationStatus == .notDetermined, self.foreground,
-                   UIApplication.shared.applicationState == .active {
-                    index.requestAccessAndIndex()
-                }
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-access-required",
                                             message: "Allow Photo access on your iPhone before identifying an original.")
             }
@@ -2458,7 +2608,8 @@ final class PullClient: ObservableObject {
     }
 
     private func runPhotoMatch(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,
-                              detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer, cancellation: CancellationFlag) {
+                              detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer, screenSession: UUID?,
+                              cancellation: CancellationFlag) {
         matchQueue.async {
             let found = index.match(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
                                     isCancelled: { cancellation.cancelled }) { [weak self] text in
@@ -2475,12 +2626,9 @@ final class PullClient: ObservableObject {
                     ? "\(found.choices.count) look alike" : found.failure.rawValue) + " (closest \(found.closest), \(found.note)" +
                     (found.video.isEmpty ? "" : ", video \(found.video)") + (found.videoUnavailable ? ", some videos unreadable" : "") + ")")
                 if found.asset == nil, !found.choices.isEmpty {
-                    self.askToSendOriginal(found.choices, to: peer)
+                    self.askToSendOriginal(found.choices, to: peer, screenSession: screenSession)
                 } else if let asset = found.asset {
-                    // One sure match goes straight to the PC, as it used to:
-                    // the person is in Photos and can't see a question here.
-                    // An edited item still asks first (export checks that).
-                    self.export(asset)
+                    self.askToSendOriginal([asset.localIdentifier], to: peer, screenSession: screenSession)
                 } else {
                     self.send("MISS \(found.failure.rawValue)\n")
                     DispatchQueue.main.async {
@@ -2492,54 +2640,56 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer, edited: Bool = false) {
-        choicePending = true
+    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer, screenSession: UUID?) {
+        if let screenSession, screenSession != liveScreen(for: peer) {
+            send("MISS confirmation-expired\n")
+            return
+        }
+        let offer = OriginalPhotoOffer(peer: peer, assetIDs: ids, screenSessionID: screenSession)
+        pendingPhotoOffer = offer
         DispatchQueue.main.async {
             guard self.fileSendPeer?.id == peer.id else { return }
-            self.choiceIDs = ids
-            self.status = edited ? "Confirm transfer of the unedited original." : "Select the original to transfer."
+            self.photoOffer = offer
+            self.status = ids.count == 1 ? "Confirm transfer of the unedited original." : "Select the original to transfer."
             // The person is dragging on the PC, likely in Photos: ask where
             // they'll see it. Opening Porthole shows the choice.
             guard UIApplication.shared.applicationState != .active, PhoneNotice.enabled else { return }
             let content = UNMutableNotificationContent()
-            content.title = ids.count == 1 ? "Send the original to \(self.computerName)?" : "Choose the photo to send"
-            content.body = edited ? "This item was edited. Tap to send its original."
-                                  : "Tap to check the photo before sending it to \(self.computerName)."
+            content.title = "Review original transfer"
+            content.body = "Open Porthole to confirm the request."
             content.sound = .default
             content.threadIdentifier = "porthole.drag"
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.drag.choose",
                                                                         content: content, trigger: nil))
         }
         let timer = DispatchWorkItem { [weak self] in
-            guard let self, self.transportPeer?.id == peer.id, self.choicePending else { return }
-            self.choicePending = false
+            guard let self, self.transportPeer?.id == peer.id, self.pendingPhotoOffer?.id == offer.id else { return }
+            self.clearPhotoOffer()
             self.send("MISS confirmation-expired\n")
             DispatchQueue.main.async {
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["porthole.drag.choose"])
                 guard self.fileSendPeer?.id == peer.id else { return }
-                self.choiceIDs = []
                 self.status = "Original transfer confirmation expired."
             }
         }
         choiceTimer = timer
         // Long enough to see the notification, open Porthole and choose; the
         // PC waits up to five minutes.
-        queue.asyncAfter(deadline: .now() + 120, execute: timer)
+        queue.asyncAfter(deadline: .now() + .seconds(OriginalPhotoOffer.validitySeconds), execute: timer)
     }
 
-    private func export(_ proposedAsset: PHAsset, approved: Bool = false) {
-        guard let peer = transportPeer, let link = connection, greeted, !exporting else { return }
+    private func export(_ identifier: String, approved offer: OriginalPhotoOffer) {
+        guard let peer = transportPeer, let link = connection, pairingCommitted, !exporting,
+              offer.permits(identifier, offerID: offer.id, transportID: peer.id, screenID: liveScreen(for: peer)) else {
+            send("MISS confirmation-expired\n")
+            return
+        }
         let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard permission == .authorized || permission == .limited,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [proposedAsset.localIdentifier], options: nil).firstObject else {
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
             send("MISS selected-item-unavailable\n")
             return
         }
         let resources = PHAssetResource.assetResources(for: asset)
-        if !approved, resources.contains(where: { $0.type == .adjustmentData || $0.type == .adjustmentBasePhoto || $0.type == .adjustmentBaseVideo }) {
-            askToSendOriginal([asset.localIdentifier], to: peer, edited: true)
-            return
-        }
         let type: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
         guard let resource = resources.first(where: { $0.type == type }) else { send("MISS\n"); return }
         let name = TransferFileName.make(resource.originalFilename, index: 0)
@@ -2718,7 +2868,7 @@ final class PullClient: ObservableObject {
         let progress = ReceiveProgress(transferID: transfer.id, name: transfer.name, bytes: transfer.bytes,
                                        received: received, phase: phase, failure: failure)
         if phase.inProgress, transfer.bytes > 0 {
-            BackgroundSend.receiving.update(fraction: progress.fraction, name: transfer.name,
+            BackgroundSend.receiving.update(transferID: transfer.id, fraction: progress.fraction,
                                             amount: phase == .saving ? "Saving" : progress.amount)
         }
         DispatchQueue.main.async {
@@ -2933,7 +3083,7 @@ final class PullClient: ObservableObject {
                 case .success(let saved):
                     // A cancel that came after it was saved is too late: it's kept.
                     if sameSession {
-                        BackgroundSend.receiving.finish(success: true)
+                        BackgroundSend.receiving.finish(transferID: transfer.id, success: true)
                         self.send("SAVED \(transfer.id)\n")
                         self.abortPush()
                     }
@@ -2987,7 +3137,7 @@ final class PullClient: ObservableObject {
         chunkedPush = false
         pushStopping = false
         if !pausing {
-            BackgroundSend.receiving.finish(success: false)
+            if let transferID { BackgroundSend.receiving.finish(transferID: transferID, success: false) }
             DispatchQueue.main.async {
                 if let transferID, self.readyToPresentReceive?.id == transferID {
                     self.readyToPresentReceive = nil
@@ -3133,28 +3283,35 @@ final class PullClient: ObservableObject {
         guard canSendClipboard(), foreground, !writingRemote,
               let peer = fileSendPeer, let generation = clipboardPreference.generation else { return }
         let board = UIPasteboard.general
+        let changeCount = board.changeCount
         if board.hasImages, let type = board.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
            let data = board.data(forPasteboardType: type), data.count <= 32 * 1024 * 1024 {
-            seenCount = board.changeCount
+            guard board.changeCount == changeCount else { return }
+            seenCount = changeCount
             clipboardImageQueue.async {
                 let png = CGImageSourceCreateWithData(data as CFData, nil).flatMap(Self.boundedClipboardPNG)
-                DispatchQueue.main.async { self.deliverPreparedClipboardImage(png, peer: peer, generation: generation) }
+                DispatchQueue.main.async {
+                    self.deliverPreparedClipboardImage(png, peer: peer, generation: generation, changeCount: changeCount)
+                }
             }
             return
         }
-        if let text = board.string, !text.isEmpty { deliverText(text); return }
-        if let url = board.url { deliverText(url.absoluteString); return }
+        if let text = board.string, !text.isEmpty { deliverText(text, changeCount: changeCount); return }
+        if let url = board.url { deliverText(url.absoluteString, changeCount: changeCount); return }
         if board.hasStrings || board.hasImages || board.hasURLs {
             clipStatus = "Send clipboard to \(peer.name)."
             return
         }
-        seenCount = board.changeCount
+        seenCount = changeCount
         if announceEmpty { clipStatus = "Clipboard is empty. Copy text, a link, or an image first." }
     }
 
-    private func deliverText(_ text: String) {
+    private func deliverText(_ text: String, changeCount: Int? = nil) {
         guard canSendClipboard() else { return }
-        seenCount = UIPasteboard.general.changeCount
+        if let changeCount {
+            guard UIPasteboard.general.changeCount == changeCount else { return }
+            seenCount = changeCount
+        }
         guard !text.isEmpty else { return }
         guard text.utf8.count <= 256 * 1024 else { clipStatus = "Clipboard text exceeds the 256 KB limit."; return }
         if isPairingText(text) { clipStatus = "Pairing details stay on this iPhone."; return }
@@ -3162,10 +3319,10 @@ final class PullClient: ObservableObject {
         clipStatus = "Clipboard queued for \(computerName)."
     }
 
-    private func deliverPreparedClipboardImage(_ data: Data?, peer: TrustedPeer, generation: Int) {
-        guard foreground, fileSendPeer?.id == peer.id, clipboardPreference.allows(generation) else { return }
+    private func deliverPreparedClipboardImage(_ data: Data?, peer: TrustedPeer, generation: Int, changeCount: Int) {
+        guard foreground, fileSendPeer?.id == peer.id, clipboardPreference.allows(generation),
+              UIPasteboard.general.changeCount == changeCount else { return }
         guard let data else { clipStatus = "Unable to prepare this clipboard image within the transfer limits."; return }
-        seenCount = UIPasteboard.general.changeCount
         queueClip(kind: "P", data: data)
         clipStatus = "Image queued for \(peer.name)."
     }

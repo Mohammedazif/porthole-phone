@@ -25,7 +25,6 @@ struct ConnectionSettings: View {
     @ObservedObject var client: PullClient
     @ObservedObject var index: PhotoIndex
     @ObservedObject var input: InputDeviceMonitor
-    var verifiesBluetooth = false
     @State private var showingSelectedPhotos = false
     @State private var settingsHelp: String?
 
@@ -55,7 +54,6 @@ struct ConnectionSettings: View {
                 index.requestAccessAndIndex(refresh: true)
             }
         }
-        .background { if verifiesBluetooth { BluetoothAutoVerification(client: client, available: true) } }
         .alert("Accessibility Settings", isPresented: Binding(
             get: { settingsHelp != nil },
             set: { if !$0 { settingsHelp = nil } }
@@ -80,6 +78,9 @@ struct ConnectionSettings: View {
                 .disabled(!client.inputControlsEnabled)
                 if client.inputControlsEnabled {
                     LabeledContent("Status", value: client.inputControlSummary)
+                    if client.inputVerificationSupported && client.inputVerificationStatus != .verified {
+                        BluetoothVerificationControl(client: client)
+                    }
                 }
             } header: {
                 Text("PC controls")
@@ -99,7 +100,7 @@ struct ConnectionSettings: View {
             } footer: {
                 if client.inputControlsEnabled && client.linked && client.inputControlSupported &&
                     client.inputVerificationSupported && client.inputVerificationStatus != .verified {
-                    Text("Choose **Set up controls** in Porthole on your PC. Then select your PC in **Settings → Bluetooth** on your iPhone.")
+                    Text("Choose **Set up controls** on your PC. Select the PC in **Settings → Bluetooth** on your iPhone, then come back and tap **Verify Bluetooth**.")
                 }
             }
             Section {

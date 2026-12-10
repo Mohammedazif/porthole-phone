@@ -85,7 +85,7 @@ enum TransferStaging {
             // Each chunk is let go before the next: without the pool iOS kept
             // every chunk until the copy ended, and a 400 MB file pushed the
             // Share extension past its memory limit (the sheet just closed).
-            let count: Int = try autoreleasepool {
+            let copyChunk = { () throws -> Int in
                 guard let chunk = try input.read(upToCount: Int(min(left, 1 << 20))), !chunk.isEmpty else {
                     throw Failure.changed
                 }
@@ -93,6 +93,11 @@ enum TransferStaging {
                 inspect?(chunk)
                 return chunk.count
             }
+            #if canImport(ObjectiveC)
+            let count = try autoreleasepool(invoking: copyChunk)
+            #else
+            let count = try copyChunk()
+            #endif
             left -= Int64(count)
         }
         if cancelled() { throw Failure.cancelled }

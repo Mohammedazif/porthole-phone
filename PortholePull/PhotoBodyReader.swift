@@ -153,37 +153,8 @@ final class PhotoBodyReader: TransferBodyReader {
     }
 }
 
-/// Finds the Photo Library items the Share Sheet passed on, by their
-/// original file name (and size, when it is known).
+/// The size estimate Photos supplies for a known, explicitly selected resource.
 enum PhotoLibraryLookup {
-    static func identifier(named name: String, bytes: Int64?) -> String? {
-        let base = (name as NSString).deletingPathExtension.lowercased()
-        let ext = (name as NSString).pathExtension.lowercased()
-        let videos = ["mov", "mp4", "m4v", "hevc", "avi"]
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let assets: PHFetchResult<PHAsset> = ext.isEmpty
-            ? PHAsset.fetchAssets(with: options)
-            : PHAsset.fetchAssets(with: videos.contains(ext) ? .video : .image, options: options)
-        var found: String?
-        var fallback: String?
-        assets.enumerateObjects { asset, _, stop in
-            for resource in PHAssetResource.assetResources(for: asset) {
-                let original = resource.originalFilename.lowercased()
-                let originalBase = (original as NSString).deletingPathExtension
-                guard original == name.lowercased() || (ext.isEmpty && originalBase == base) else { continue }
-                if let bytes, let size = Self.size(of: resource), size != bytes { continue }
-                if bytes == nil || Self.size(of: resource) != nil {
-                    found = asset.localIdentifier
-                    stop.pointee = true
-                    return
-                }
-                if fallback == nil { fallback = asset.localIdentifier }
-            }
-        }
-        return found ?? fallback
-    }
-
     static func size(of resource: PHAssetResource) -> Int64? {
         guard resource.responds(to: Selector(("fileSize"))) else { return nil }
         return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value

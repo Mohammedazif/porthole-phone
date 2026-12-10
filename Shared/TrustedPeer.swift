@@ -149,6 +149,29 @@ struct TrustedBroadcastStatus: Codable, Equatable {
     let message: String?
     let updatedAt: Date
     var audioSent: Bool?
+    var sessionID: UUID?
+
+    func liveSession(for peer: TrustedPeer, now: Date = Date()) -> UUID? {
+        guard peerID == peer.stableID, phase == .live, (0..<8).contains(now.timeIntervalSince(updatedAt)) else {
+            return nil
+        }
+        return sessionID
+    }
+}
+
+struct BroadcastInputRestriction: Codable {
+    let pairingID: UUID
+    let fingerprint: String
+    let commandID: String
+    let deadline: Date
+
+    func belongs(to peer: TrustedPeer) -> Bool {
+        pairingID == peer.stableID && fingerprint == peer.fingerprint
+    }
+
+    func requiresStop(for peer: TrustedPeer, now: Date) -> Bool {
+        belongs(to: peer) && now >= deadline
+    }
 }
 
 enum TrustedPeerStore {
@@ -157,13 +180,49 @@ enum TrustedPeerStore {
 
     private static var directory: URL? { containerURL?.appendingPathComponent("Pairing", isDirectory: true) }
 
-    static func load() -> TrustedPeer? { read("peer.json") }
-    @discardableResult static func save(_ peer: TrustedPeer) -> Bool { write(peer, "peer.json") }
-    static func clear() {
-        remove("peer.json")
+    static func load() -> TrustedPeer? {
+        guard let peer: TrustedPeer = read("peer.json"), !isRevoked(peer) else { return nil }
+        return peer
+    }
+
+    @discardableResult static func save(_ peer: TrustedPeer) -> Bool {
+        !isRevoked(peer) && write(peer, "peer.json")
+    }
+
+    /// Removing peer.json invalidates the current Broadcast and legacy Share grant.
+    @discardableResult static func clear() -> Bool {
+        guard remove("peer.json") else { return false }
         remove("file-share.json")
         remove("screen-share.json")
         remove("broadcast-stop.json")
+        remove("broadcast-input-restriction.json")
+        return true
+    }
+
+    /// A durable marker takes effect before deleting registry data or Keychain items.
+    @discardableResult static func revoke(_ peer: TrustedPeer, in directory: URL) -> Bool {
+        guard let url = revocationURL(for: peer, in: directory) else { return false }
+        return write(true, to: url)
+    }
+
+    static func isRevoked(_ peer: TrustedPeer) -> Bool {
+        directory.map { isRevoked(peer, in: $0) } ?? false
+    }
+
+    static func isRevoked(_ peer: TrustedPeer, in directory: URL) -> Bool {
+        guard let url = revocationURL(for: peer, in: directory) else { return true }
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            return true
+        } catch {
+            return !isMissing(error)
+        }
+    }
+
+    private static func revocationURL(for peer: TrustedPeer, in directory: URL) -> URL? {
+        guard let fingerprint = TrustedPeer.normalizeFingerprint(peer.fingerprint) else { return nil }
+        let key = "\(peer.stableID.uuidString.lowercased())-\(fingerprint)"
+        return directory.appendingPathComponent("Revoked", isDirectory: true).appendingPathComponent(key)
     }
 
     static func saveFileShareTicket(_ ticket: String, for peer: TrustedPeer) {
@@ -228,10 +287,10 @@ enum TrustedPeerStore {
 
     static func broadcastStatus() -> TrustedBroadcastStatus? { read("broadcast.json") }
     static func publishBroadcast(peer: TrustedPeer?, phase: BroadcastPhase, message: String? = nil,
-                                 audioSent: Bool? = nil) {
+                                 audioSent: Bool? = nil, sessionID: UUID? = nil) {
         if let peer, load()?.samePairing(as: peer) != true { return }
         write(TrustedBroadcastStatus(peerID: peer?.stableID, phase: phase, message: message,
-                                     updatedAt: Date(), audioSent: audioSent), "broadcast.json")
+                                     updatedAt: Date(), audioSent: audioSent, sessionID: sessionID), "broadcast.json")
     }
 
     static func requestBroadcastStop(peer: TrustedPeer) -> Bool {
@@ -241,7 +300,28 @@ enum TrustedPeerStore {
 
     static func shouldStopBroadcast(peer: TrustedPeer) -> Bool {
         let requested: UUID? = read("broadcast-stop.json")
-        return requested == peer.stableID
+        if requested == peer.stableID { return true }
+        return broadcastInputRestriction(for: peer)?.requiresStop(for: peer, now: Date()) == true
+    }
+
+    static func broadcastInputRestriction(for peer: TrustedPeer) -> BroadcastInputRestriction? {
+        guard let pending: BroadcastInputRestriction = read("broadcast-input-restriction.json"),
+              pending.belongs(to: peer) else { return nil }
+        return pending
+    }
+
+    static func armBroadcastInputRestriction(peer: TrustedPeer, commandID: String, deadline: Date) -> Bool {
+        guard load()?.samePairing(as: peer) == true else { return false }
+        let existing = broadcastInputRestriction(for: peer)?.deadline ?? deadline
+        return write(BroadcastInputRestriction(pairingID: peer.stableID, fingerprint: peer.fingerprint,
+                                               commandID: commandID, deadline: min(existing, deadline)),
+                     "broadcast-input-restriction.json")
+    }
+
+    static func acknowledgeBroadcastInputRestriction(peer: TrustedPeer, commandID: String) {
+        if broadcastInputRestriction(for: peer)?.commandID == commandID {
+            remove("broadcast-input-restriction.json")
+        }
     }
 
     static func clearBroadcastStop(peer: TrustedPeer) {
@@ -254,11 +334,16 @@ enum TrustedPeerStore {
     }
 
     @discardableResult private static func write<Value: Encodable>(_ value: Value, _ name: String) -> Bool {
-        guard let url = directory?.appendingPathComponent(name), let data = try? JSONEncoder().encode(value) else { return false }
+        guard let url = directory?.appendingPathComponent(name) else { return false }
+        return write(value, to: url)
+    }
+
+    private static func write<Value: Encodable>(_ value: Value, to url: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(value) else { return false }
         do {
-            #if os(iOS)
             var parent = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            #if os(iOS)
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try parent.setResourceValues(values)
@@ -270,8 +355,19 @@ enum TrustedPeerStore {
         } catch { return false }
     }
 
-    private static func remove(_ name: String) {
-        guard let url = directory?.appendingPathComponent(name) else { return }
-        try? FileManager.default.removeItem(at: url)
+    @discardableResult private static func remove(_ name: String) -> Bool {
+        guard let url = directory?.appendingPathComponent(name) else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return isMissing(error)
+        }
+    }
+
+    private static func isMissing(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
     }
 }

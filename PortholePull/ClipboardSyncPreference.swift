@@ -11,7 +11,7 @@ final class ClipboardSyncPreference {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        enabled = defaults.object(forKey: key) as? Bool ?? true
+        enabled = defaults.object(forKey: key) as? Bool ?? false
     }
 
     var generation: Int? {

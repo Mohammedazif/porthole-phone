@@ -211,7 +211,23 @@ struct SavedPCRegistry: Codable, Equatable {
 /// left in place, so an interrupted migration simply runs again, and an older build
 /// still finds its PC.
 struct SavedPCStore {
-    enum Failure: Error { case unavailable, unreadable, newerVersion }
+    enum Failure: Error, Equatable { case unavailable, unreadable, newerVersion }
+
+    struct LoadResult {
+        let registry: SavedPCRegistry
+        let failure: Failure?
+        var persisted: Bool { failure == nil }
+    }
+
+    enum Contents {
+        case missing
+        case registry(SavedPCRegistry)
+        case failure(Failure)
+    }
+
+    private struct Version: Decodable {
+        let version: Int
+    }
 
     let directory: URL
     private var url: URL { directory.appendingPathComponent("pcs.json") }
@@ -224,55 +240,77 @@ struct SavedPCStore {
         PortholeAppGroup.containerURL.map { SavedPCStore(directory: $0.appendingPathComponent("Pairing", isDirectory: true)) }
     }
 
-    /// Reads the list. Without one, builds it from the earlier single-PC record and
-    /// saves it; `persisted` is false when that write failed (try again later).
-    func load(migrating legacy: () -> (TrustedPeer?, PairedChannelAuthorization?)) -> (registry: SavedPCRegistry, persisted: Bool) {
+    private static let local = SavedPCStore(directory: FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("PortholePairing", isDirectory: true))
+
+    static var application: SavedPCStore { shared() ?? local }
+
+    /// Migrate the earlier single-PC record only when the list is missing.
+    /// The fallback shown for an unreadable list never replaces its bytes.
+    func load(migrating legacy: () -> (TrustedPeer?, PairedChannelAuthorization?)) -> LoadResult {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        if let data = try? Data(contentsOf: url) {
-            if let registry = try? JSONDecoder().decode(SavedPCRegistry.self, from: data),
-               registry.version <= SavedPCRegistry.currentVersion {
-                return (registry, true)
-            }
-            // A damaged or newer file is kept for a later version to read.
-            let (peer, share) = legacy()
-            return (SavedPCRegistry.migrated(from: peer, fileShare: share), false)
+        let contents = readContents()
+        if case .registry(let registry) = contents {
+            return LoadResult(registry: registry, failure: nil)
         }
         let (peer, share) = legacy()
         let registry = SavedPCRegistry.migrated(from: peer, fileShare: share)
-        return (registry, write(registry))
+        if case .failure(let failure) = contents {
+            return LoadResult(registry: registry, failure: failure)
+        }
+        return LoadResult(registry: registry, failure: write(registry) ? nil : .unavailable)
     }
 
     /// Reads without migrating: what the Share extension uses.
     func read() -> SavedPCRegistry? {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        guard let data = try? Data(contentsOf: url),
-              let registry = try? JSONDecoder().decode(SavedPCRegistry.self, from: data),
-              registry.version <= SavedPCRegistry.currentVersion else { return nil }
+        guard case .registry(let registry) = contents() else { return nil }
         return registry
     }
 
-    @discardableResult
-    func save(_ registry: SavedPCRegistry) -> Bool {
+    func contents() -> Contents {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        return write(registry)
+        return readContents()
     }
 
     /// Applies a change to the list on disk and saves it. Nil when it couldn't be saved.
     @discardableResult
-    func update(_ change: (inout SavedPCRegistry) -> Void) -> SavedPCRegistry? {
+    func update(missingRegistry: () -> SavedPCRegistry = { SavedPCRegistry() },
+                _ change: (inout SavedPCRegistry) -> Void) -> SavedPCRegistry? {
         Self.lock.lock()
         defer { Self.lock.unlock() }
-        var registry = SavedPCRegistry()
-        if let data = try? Data(contentsOf: url) {
-            guard let stored = try? JSONDecoder().decode(SavedPCRegistry.self, from: data),
-                  stored.version <= SavedPCRegistry.currentVersion else { return nil }
-            registry = stored
+        let previous: SavedPCRegistry?
+        switch readContents() {
+        case .missing: previous = nil
+        case .registry(let stored): previous = stored
+        case .failure: return nil
         }
+        var registry = previous ?? missingRegistry()
         change(&registry)
+        if registry == previous { return registry }
         return write(registry) ? registry : nil
+    }
+
+    private func readContents() -> Contents {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
+            return .missing
+        } catch {
+            return .failure(.unavailable)
+        }
+        let decoder = JSONDecoder()
+        if let version = try? decoder.decode(Version.self, from: data),
+           version.version > SavedPCRegistry.currentVersion {
+            return .failure(.newerVersion)
+        }
+        guard let registry = try? decoder.decode(SavedPCRegistry.self, from: data),
+              registry.version == SavedPCRegistry.currentVersion else { return .failure(.unreadable) }
+        return .registry(registry)
     }
 
     private func write(_ registry: SavedPCRegistry) -> Bool {
@@ -301,13 +339,19 @@ extension TrustedPeerStore {
     static func shareDestinations() -> [SavedPC] {
         let active = load()
         let activeReady = active.map { fileSharePeer(matching: $0) != nil } ?? false
-        guard let registry = SavedPCStore.shared()?.read() else {
+        guard let contents = SavedPCStore.shared()?.contents() else { return [] }
+        let registry: SavedPCRegistry
+        switch contents {
+        case .registry(let stored): registry = stored
+        case .missing:
             // Data from an earlier version: only the selected PC.
             guard let active, activeReady else { return [] }
             return SavedPCRegistry.migrated(from: active, fileShare: nil).pcs
+        case .failure: return []
         }
         let usable = registry.pcs.filter { pc in
-            pc.uploadDestination != nil || (activeReady && active.map { pc.matches($0) } == true)
+            !isRevoked(pc.peer) &&
+                (pc.uploadDestination != nil || (activeReady && active.map { pc.matches($0) } == true))
         }
         let firstID = (active.flatMap { peer in usable.first { $0.matches(peer) } } ?? registry.selectedPC)?.id
         return usable.filter { $0.id == firstID } + usable.filter { $0.id != firstID }
@@ -316,9 +360,13 @@ extension TrustedPeerStore {
     /// Where a reviewed batch goes: the PC it was reviewed for, if it is still saved
     /// with the same pinned certificate. Nil once that PC is forgotten or re-paired.
     static func uploadDestination(matching reviewed: TrustedPeer) -> TrustedPeer? {
-        if let current = load(), current.samePairing(as: reviewed), let destination = fileSharePeer(matching: current) {
-            return destination
+        guard !isRevoked(reviewed), let contents = SavedPCStore.shared()?.contents() else { return nil }
+        switch contents {
+        case .registry(let registry):
+            guard let pc = registry.pc(matching: reviewed) else { return nil }
+            return fileSharePeer(matching: reviewed) ?? pc.uploadDestination
+        case .missing: return fileSharePeer(matching: reviewed)
+        case .failure: return nil
         }
-        return SavedPCStore.shared()?.read()?.pc(matching: reviewed)?.uploadDestination
     }
 }

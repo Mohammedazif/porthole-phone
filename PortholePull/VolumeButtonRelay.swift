@@ -21,6 +21,7 @@ final class VolumeButtonRelay {
     private let press: (_ louder: Bool) -> Void
     private let stuck: () -> Void
     private let note: (String) -> Void
+    private let didRestore: () -> Void
     private var observation: NSKeyValueObservation?
     private var notificationObservers: [NSObjectProtocol] = []
     private var timer: Timer?
@@ -33,6 +34,7 @@ final class VolumeButtonRelay {
     /// set (zero) is never taken for the person's choice.
     private static let ownVolumeKey = "porthole.volume-buttons.own-volume"
     private static let holdingKey = "porthole.volume-buttons.holding"
+    var needsRestoration: Bool { UserDefaults.standard.bool(forKey: Self.holdingKey) }
     private var ownVolume: Float? {
         get { (UserDefaults.standard.object(forKey: Self.ownVolumeKey) as? NSNumber)?.floatValue }
         set { UserDefaults.standard.set(newValue.map { NSNumber(value: $0) }, forKey: Self.ownVolumeKey) }
@@ -46,6 +48,7 @@ final class VolumeButtonRelay {
     /// the old level again, which is not a press.
     private var undone: (level: Float, at: Date)?
     private var restoreCheck: DispatchWorkItem?
+    private var lastRecoveryAttempt = Date.distantPast
     private var heardFrom: Set<String> = []
     private var lastReason: String?
     private var notesLeft = 0
@@ -79,11 +82,13 @@ final class VolumeButtonRelay {
     }
 
     init(inactiveReason: @escaping () -> String?, press: @escaping (_ louder: Bool) -> Void,
-         stuck: @escaping () -> Void, note: @escaping (String) -> Void) {
+         stuck: @escaping () -> Void, note: @escaping (String) -> Void,
+         didRestore: @escaping () -> Void) {
         self.inactiveReason = inactiveReason
         self.press = press
         self.stuck = stuck
         self.note = note
+        self.didRestore = didRestore
     }
 
     deinit {
@@ -158,8 +163,7 @@ final class VolumeButtonRelay {
             let current = currentLevel()
             // Zero is not taken as the person's level: it is what this relay
             // holds, and what an interrupted hold could have left behind.
-            if current > Self.ownLevelFloor, !UserDefaults.standard.bool(forKey: Self.holdingKey) { ownVolume = current }
-            if ownVolume == nil { ownVolume = 0.5 }
+            if !needsRestoration { ownVolume = current }
             UserDefaults.standard.set(true, forKey: Self.holdingKey)
             send(note: "engaged: iPhone volume \(Self.percent(ownVolume ?? 0)) remembered, held at \(Self.percent(Self.holdLevel))")
             if current > Self.holdLevel + Self.sameLevel { undone = (current, Date()) }
@@ -167,11 +171,8 @@ final class VolumeButtonRelay {
         } else if let reason, engaged {
             send(note: "released: \(reason)")
             disengage()
-        } else if let reason, !engaged, UserDefaults.standard.bool(forKey: Self.holdingKey) {
-            // Porthole stopped while holding (quit, or a crash): give the level back now.
-            engaged = true
-            send(note: "released after a restart: \(reason)")
-            disengage()
+        } else if reason != nil, !engaged, needsRestoration {
+            restoreOwnVolume()
         } else if let reason, reason != lastReason {
             send(note: "idle: \(reason)")
         }
@@ -181,10 +182,24 @@ final class VolumeButtonRelay {
     private func disengage() {
         guard engaged else { return }
         engaged = false
+        lastRecoveryAttempt = .distantPast
+        restoreOwnVolume()
+    }
+
+    private func restoreOwnVolume() {
+        guard restoring == nil, Date().timeIntervalSince(lastRecoveryAttempt) >= 3,
+              let own = ownVolume, (0...1).contains(own) else { return }
+        lastRecoveryAttempt = .now
+        if abs(currentLevel() - own) < Self.sameLevel {
+            confirmRestoration()
+        } else {
+            put(own, releasingHold: true)
+        }
+    }
+
+    private func confirmRestoration() {
         UserDefaults.standard.set(false, forKey: Self.holdingKey)
-        let own = ownVolume ?? 0.5
-        send(note: "iPhone volume put back to \(Self.percent(own))")
-        put(own)
+        didRestore()
     }
 
     private var systemReportsNoted = 0
@@ -198,8 +213,17 @@ final class VolumeButtonRelay {
         let explicit = reason == "ExplicitVolumeChange"
         let previous = lastBySource[source] ?? value
         lastBySource[source] = value
+        if explicit, !engaged, restoring == nil, needsRestoration, source == primarySource, inactiveReason() != nil {
+            ownVolume = value
+            confirmRestoration()
+            return
+        }
         evaluate()
         guard engaged else {
+            if let target = restoring, source == primarySource, abs(value - target) < Self.sameLevel {
+                restoreConfirmed = true
+                return
+            }
             // The person's own level, unless it is this relay putting one back.
             if value > Self.ownLevelFloor, restoring.map({ abs(value - $0) >= Self.sameLevel }) ?? true,
                !UserDefaults.standard.bool(forKey: Self.holdingKey) {
@@ -233,7 +257,7 @@ final class VolumeButtonRelay {
         }
     }
 
-    private func put(_ value: Float) {
+    private func put(_ value: Float, releasingHold: Bool = false) {
         restoring = value
         restoreConfirmed = false
         installVolumeView()
@@ -250,7 +274,9 @@ final class VolumeButtonRelay {
             guard let self, self.restoring == value else { return }
             self.restoring = nil
             let now = self.currentLevel()
-            if !self.restoreConfirmed, abs(now - value) >= Self.sameLevel {
+            if self.restoreConfirmed || abs(now - value) < Self.sameLevel {
+                if releasingHold && !self.engaged { self.confirmRestoration() }
+            } else {
                 self.send(note: "volume stayed at \(Self.percent(now)), wanted \(Self.percent(value))")
                 self.stuck()
             }

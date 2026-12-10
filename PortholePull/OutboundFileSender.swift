@@ -41,6 +41,7 @@ final class OutboundFileSender: ObservableObject {
         var digest: String
         var sent = false
         var source: TransferSource = .staged
+        var sourceIdentity: TransferFileIdentity? = nil
     }
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var items: [Item] = []
@@ -56,7 +57,16 @@ final class OutboundFileSender: ObservableObject {
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var secondsLeft: Double?
     private let queue = DispatchQueue(label: "porthole.sendFiles")
-    private let preparation = PreparationCancellation()
+    private let preparation = TransferPreparation()
+    private let preparationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "porthole.prepareFiles"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private var preparationAttempt: UUID?
+    private var preparationDeadline: DispatchWorkItem?
     private var generation = UUID()
     private var files: [Item] = []
     private var journalBatch: OutboundTransferJournal.Batch?
@@ -92,6 +102,7 @@ final class OutboundFileSender: ObservableObject {
     private var awaitingReceipt = false
     /// Version 4: the checksum of the file being sent, taken as it goes.
     private var bodyHash: SHA256?
+    private var openedFileIdentity: TransferFileIdentity?
     /// Bytes of the active file not read yet, and pieces on their way.
     private var unread: Int64 = 0
     private var inFlight = 0
@@ -110,106 +121,164 @@ final class OutboundFileSender: ObservableObject {
     /// accessible, unedited Photo Library items are read from their sources.
     func prepare(_ picks: [SendPick], for peer: TrustedPeer) {
         let attempt = preparation.begin()
+        preparationQueue.cancelAllOperations()
         queue.async {
+            guard !self.preparation.isCancelled(attempt) else { return }
             self.cleanUp()
+            self.preparationAttempt = attempt
             self.publish(.preparing, message: "Preparing…")
-            do {
-                guard !picks.isEmpty else { throw SendError.message("Nothing selected.") }
-                guard picks.count <= TransferStaging.maxItems else { throw SendError.message("Send up to 500 items at a time.") }
-                let journal = OutboundTransferJournal(container: PortholeAppGroup.containerURL ?? Self.privateContainer)
-                let batch = try journal.makeBatch(for: peer)
-                self.journalBatch = batch
-                self.destination = peer.remembered
-                var remaining = TransferStaging.maxBatchBytes
-                let cancelled = { self.preparation.isCancelled(attempt) || batch.isRevoked }
-                // A PC that takes the checksum after the file needs only the
-                // size now: nothing is read before sending starts.
-                let quick = peer.receiveVersion >= 4
-                for (index, pick) in picks.enumerated() {
-                    if cancelled() { throw TransferStaging.Failure.cancelled }
-                    if picks.count > 1 { self.publish(.preparing, message: "Preparing \(index + 1) of \(picks.count)…") }
-                    let began = Date()
-                    var how = "file"
-                    let item: Item
-                    switch pick {
-                    case .file(let url):
-                        item = try Self.original(url, index: index, batch: batch, quick: quick, cancelled: cancelled)
-                    case .photo(let identifier, let provider):
-                        if let identifier, let photo = try Self.libraryItem(identifier, picker: provider, index: index,
-                                                                             batch: batch, quick: quick, cancelled: cancelled) {
-                            item = photo
-                            how = "direct from Photo Library"
-                        } else if let provider {
-                            if cancelled() { throw TransferStaging.Failure.cancelled }
-                            how = "copy from the picker"
-                            item = try Self.copy(provider, index: index, batch: batch, remaining: remaining,
-                                                 quick: quick, cancelled: cancelled)
-                            remaining -= item.bytes
-                        } else {
-                            throw SendError.message("This item is no longer in your Photo Library.")
+            self.armPreparationDeadline(attempt)
+            self.preparationQueue.addOperation {
+                let result = Result { try self.stage(picks, for: peer, attempt: attempt) }
+                self.queue.async {
+                    guard self.preparationAttempt == attempt, !self.preparation.isCancelled(attempt) else {
+                        if case .success(let (batch, _)) = result { try? batch.discard() }
+                        return
+                    }
+                    self.stopPreparation()
+                    switch result {
+                    case .success(let (batch, reviewed)):
+                        self.journalBatch = batch
+                        self.destination = reviewed.destination
+                        self.manifest = reviewed
+                        self.protocolVersion = reviewed.version
+                        self.files = reviewed.files.enumerated().map { index, file in
+                            Item(id: file.id, url: batch.itemURL(named: file.name, index: index), name: file.name,
+                                 bytes: file.bytes, digest: file.digest, source: file.source ?? .staged,
+                                 sourceIdentity: file.sourceIdentity)
                         }
+                        self.publish(.ready, message: "")
+                    case .failure(let error):
+                        DiagnosticLog.note("send: file preparation failed (\(error.localizedDescription))")
+                        self.fail(error.localizedDescription)
                     }
-                    self.files.append(item)
-                    DiagnosticLog.note(String(format: "send: prepared %@ (%lld bytes, %@%@) in %.1f s", item.name, item.bytes,
-                                              how, item.digest.isEmpty ? ", checksum while sending" : ", read through first",
-                                              Date().timeIntervalSince(began)))
-                }
-                if cancelled() { throw TransferStaging.Failure.cancelled }
-                let manifest = OutboundTransferManifest(id: batch.id, destination: peer.remembered,
-                                                        files: self.files.map { file in
-                    .init(id: file.id, name: file.name, bytes: file.bytes, digest: file.digest, sent: false,
-                          source: file.source.isStaged ? nil : file.source)
-                })
-                let reviewed = try batch.saveSelection(manifest, version: peer.receiveVersion)
-                for (file, pick) in zip(reviewed.files, picks) {
-                    if file.isStaged, case .photo(let identifier?, _) = pick {
-                        ActivityThumbs.rememberSource(.photo(asset: identifier, resource: file.name), for: file.id)
-                    }
-                }
-                self.files = reviewed.files.enumerated().map { index, file in
-                    Item(id: file.id, url: batch.itemURL(named: file.name, index: index), name: file.name,
-                         bytes: file.bytes, digest: file.digest, source: file.source ?? .staged)
-                }
-                self.manifest = reviewed
-                self.protocolVersion = reviewed.version
-                self.publish(.ready, message: "")
-            } catch {
-                self.cleanUp()
-                if self.preparation.isCancelled(attempt) { self.publish(.cancelled, message: "") }
-                else {
-                    DiagnosticLog.note("send: file preparation failed (\(error.localizedDescription))")
-                    self.fail(error.localizedDescription)
                 }
             }
         }
     }
 
+    private func stage(_ picks: [SendPick], for peer: TrustedPeer, attempt: UUID) throws
+        -> (OutboundTransferJournal.Batch, OutboundTransferManifest) {
+        guard !preparation.isCancelled(attempt) else { throw TransferStaging.Failure.cancelled }
+        guard !picks.isEmpty else { throw SendError.message("Nothing selected.") }
+        guard picks.count <= TransferStaging.maxItems else { throw SendError.message("Send up to 500 items at a time.") }
+        let journal = OutboundTransferJournal(container: PortholeAppGroup.containerURL ?? Self.privateContainer)
+        let batch = try journal.makeBatch(for: peer)
+        var complete = false
+        defer { if !complete { try? batch.discard() } }
+        var remaining = TransferStaging.maxBatchBytes
+        var staged: [OutboundTransferManifest.File] = []
+        let preparation = preparation
+        let cancelled = {
+            preparation.touch(attempt)
+            return preparation.isCancelled(attempt) || batch.isRevoked
+        }
+        guard !TrustedPeerStore.isRevoked(peer, in: SavedPCStore.application.directory) else {
+            throw TransferStaging.Failure.cancelled
+        }
+        let quick = peer.receiveVersion >= 4
+        for (index, pick) in picks.enumerated() {
+            if cancelled() { throw TransferStaging.Failure.cancelled }
+            if picks.count > 1 {
+                queue.async {
+                    guard self.preparationAttempt == attempt else { return }
+                    self.publish(.preparing, message: "Preparing \(index + 1) of \(picks.count)…")
+                }
+            }
+            let item: Item
+            switch pick {
+            case .file(let url):
+                item = try original(url, index: index, batch: batch, quick: quick, attempt: attempt, cancelled: cancelled)
+            case .photo(let identifier, let provider):
+                if let identifier, let photo = try libraryItem(identifier, picker: provider, index: index,
+                                                               batch: batch, quick: quick, attempt: attempt, cancelled: cancelled) {
+                    item = photo
+                } else if let provider {
+                    if cancelled() { throw TransferStaging.Failure.cancelled }
+                    item = try copy(provider, index: index, batch: batch, remaining: remaining, quick: quick,
+                                    attempt: attempt, cancelled: cancelled)
+                    remaining -= item.bytes
+                } else {
+                    throw SendError.message("This item is no longer in your Photo Library.")
+                }
+            }
+            staged.append(.init(id: item.id, name: item.name, bytes: item.bytes, digest: item.digest, sent: false,
+                                source: item.source.isStaged ? nil : item.source, sourceIdentity: item.sourceIdentity))
+        }
+        if cancelled() || TrustedPeerStore.isRevoked(peer, in: SavedPCStore.application.directory) {
+            throw TransferStaging.Failure.cancelled
+        }
+        let reviewed = try batch.saveSelection(.init(id: batch.id, destination: peer.remembered, files: staged),
+                                               version: peer.receiveVersion)
+        for (file, pick) in zip(reviewed.files, picks) {
+            if file.isStaged, case .photo(let identifier?, _) = pick {
+                ActivityThumbs.rememberSource(.photo(asset: identifier, resource: file.name), for: file.id)
+            }
+        }
+        complete = true
+        return (batch, reviewed)
+    }
+
+    private func armPreparationDeadline(_ attempt: UUID) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.preparationAttempt == attempt, !self.preparation.isCancelled(attempt) else { return }
+            guard self.preparation.isIdle(attempt, for: .seconds(120)) else {
+                self.armPreparationDeadline(attempt)
+                return
+            }
+            self.stopPreparation()
+            self.publish(.failed, message: "A selected item stopped preparing. Open it in Files or Photos and try again.")
+        }
+        preparationDeadline = work
+        queue.asyncAfter(deadline: .now() + 15, execute: work)
+    }
+
+    private func stopPreparation() {
+        preparationDeadline?.cancel()
+        preparationDeadline = nil
+        if let preparationAttempt { preparation.cancel(preparationAttempt) }
+        preparationAttempt = nil
+    }
+
     /// A file picked in Files: measured where it is and kept as a bookmark.
-    private static func original(_ url: URL, index: Int, batch: OutboundTransferJournal.Batch, quick: Bool,
-                                 cancelled: @escaping () -> Bool) throws -> Item {
+    private func original(_ url: URL, index: Int, batch: OutboundTransferJournal.Batch, quick: Bool,
+                          attempt: UUID, cancelled: @escaping () -> Bool) throws -> Item {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let bookmark = try url.bookmarkData()
         let name = TransferFileName.make(url.lastPathComponent, index: index)
-        if quick, let bytes = localSize(of: url), bytes > 0 {
+        if quick, let bytes = Self.localSize(of: url), bytes > 0 {
+            let reader = try FileBodyReader(url: url)
+            defer { reader.close() }
+            let identity = try reader.identity()
+            guard identity.bytes == bytes else { throw TransferStaging.Failure.changed }
             return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: bytes,
-                        digest: "", source: .file(bookmark: bookmark))
+                        digest: "", source: .file(bookmark: bookmark), sourceIdentity: identity)
         }
         var coordinatorError: NSError?
-        var measured: Result<(bytes: Int64, digest: String), Error>?
+        var measured: Result<(identity: TransferFileIdentity, digest: String), Error>?
         // Coordinated, so a file still in iCloud Drive is downloaded first.
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinated in
+        let coordinator = NSFileCoordinator()
+        guard preparation.track(attempt, cancel: coordinator.cancel) else { throw TransferStaging.Failure.cancelled }
+        defer { preparation.untrack(attempt) }
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinated in
             measured = Result {
                 let reader = try FileBodyReader(url: coordinated)
                 defer { reader.close() }
-                return try TransferMeasure.measure(reader, cancelled: cancelled)
+                let identity = try reader.identity()
+                let body = try TransferMeasure.measure(reader, cancelled: cancelled)
+                guard try reader.identity().matches(expectedBytes: body.bytes, reviewed: identity) else {
+                    throw TransferStaging.Failure.changed
+                }
+                return (identity, body.digest)
             }
         }
         if let coordinatorError { throw coordinatorError }
         guard let measured else { throw SendError.message("Unable to read \(name).") }
         let result = try measured.get()
-        return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: result.bytes,
-                    digest: result.digest, source: .file(bookmark: bookmark))
+        return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name,
+                    bytes: result.identity.bytes, digest: result.digest, source: .file(bookmark: bookmark),
+                    sourceIdentity: result.identity)
     }
 
     /// The size of a file already on this iPhone (not one still in iCloud).
@@ -221,12 +290,12 @@ final class OutboundFileSender: ObservableObject {
     }
 
     /// Reads from Photos when the picked version can be identified directly.
-    private static func libraryItem(_ identifier: String, picker: NSItemProvider?, index: Int, batch: OutboundTransferJournal.Batch,
-                                    quick: Bool, cancelled: @escaping () -> Bool) throws -> Item? {
+    private func libraryItem(_ identifier: String, picker: NSItemProvider?, index: Int, batch: OutboundTransferJournal.Batch,
+                             quick: Bool, attempt: UUID, cancelled: @escaping () -> Bool) throws -> Item? {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return nil }
         let resource: PHAssetResource?
         if let picker {
-            resource = pickerType(picker).flatMap { PhotoBodyReader.uneditedResource(of: asset, offeredAs: $0) }
+            resource = Self.pickerType(picker).flatMap { PhotoBodyReader.uneditedResource(of: asset, offeredAs: $0) }
         } else {
             resource = PhotoBodyReader.resource(of: asset, named: nil)
         }
@@ -240,6 +309,8 @@ final class OutboundFileSender: ObservableObject {
         do {
             let reader = try PhotoBodyReader(asset: identifier, resource: resource.originalFilename)
             defer { reader.close() }
+            guard preparation.track(attempt, cancel: reader.close) else { throw TransferStaging.Failure.cancelled }
+            defer { preparation.untrack(attempt) }
             let measured = try TransferMeasure.measure(reader, cancelled: cancelled)
             return Item(id: UUID(), url: batch.itemURL(named: name, index: index), name: name, bytes: measured.bytes,
                         digest: measured.digest, source: source)
@@ -256,27 +327,28 @@ final class OutboundFileSender: ObservableObject {
     }
 
     /// Exports the version the picker offered, including edits.
-    private static func copy(_ provider: NSItemProvider, index: Int, batch: OutboundTransferJournal.Batch,
-                             remaining: Int64, quick: Bool, cancelled: @escaping () -> Bool) throws -> Item {
-        guard let type = pickerType(provider) else {
+    private func copy(_ provider: NSItemProvider, index: Int, batch: OutboundTransferJournal.Batch,
+                      remaining: Int64, quick: Bool, attempt: UUID, cancelled: @escaping () -> Bool) throws -> Item {
+        guard let type = Self.pickerType(provider) else {
             throw SendError.message("This item can't be sent.")
         }
         let done = DispatchSemaphore(value: 0)
-        var result: Result<Item, Error> = .failure(SendError.message("Unable to prepare this item."))
-        _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+        let outcome = ProviderOutcome()
+        let directory = batch.folder.appendingPathComponent(String(index), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let progress = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
             defer { done.signal() }
+            guard !cancelled() else { return }
             guard let url else {
-                result = .failure(error ?? SendError.message("Unable to prepare this item."))
+                outcome.set(.failure(error ?? SendError.message("Unable to prepare this item.")))
                 return
             }
-            result = Result {
+            outcome.set(Result {
                 var wanted = provider.suggestedName ?? url.deletingPathExtension().lastPathComponent
                 if (wanted as NSString).pathExtension.isEmpty, !url.pathExtension.isEmpty {
                     wanted += ".\(url.pathExtension)"
                 }
                 let name = TransferFileName.make(wanted, index: index)
-                let directory = batch.folder.appendingPathComponent(String(index), isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let target = directory.appendingPathComponent(name)
                 if quick, let moved = try? TransferMeasure.takeOver(url, to: target) {
                     // Counted as Porthole's own copy, as a copy made here would be.
@@ -285,19 +357,38 @@ final class OutboundFileSender: ObservableObject {
                         try? FileManager.default.removeItem(at: target)
                         throw error
                     }
+                    if cancelled() { throw TransferStaging.Failure.cancelled }
                     return Item(id: UUID(), url: target, name: name, bytes: moved, digest: "")
                 }
                 let snapshot = try TransferStaging.snapshot(url, to: target, remaining: remaining,
                                                             reserve: batch.reserve, cancelled: cancelled)
                 return Item(id: UUID(), url: target, name: name, bytes: snapshot.bytes, digest: snapshot.digest)
+            })
+        }
+        guard preparation.track(attempt, cancel: progress.cancel) else { throw TransferStaging.Failure.cancelled }
+        defer { preparation.untrack(attempt) }
+        var seenProgress = progress.completedUnitCount
+        while done.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+            if preparation.isCancelled(attempt) || batch.isRevoked {
+                progress.cancel()
+                throw TransferStaging.Failure.cancelled
+            }
+            let currentProgress = progress.completedUnitCount
+            if seenProgress != currentProgress {
+                seenProgress = currentProgress
+                preparation.touch(attempt)
             }
         }
-        done.wait()
+        guard !cancelled(), let result = outcome.get() else { throw TransferStaging.Failure.cancelled }
         return try result.get()
     }
 
     func refreshPending(for peer: TrustedPeer?) {
         queue.async {
+            if self.link != nil, !self.checkRevocation() {
+                self.publishPending()
+                return
+            }
             // The file transfer has its own connection: a moment without
             // Porthole's link to the PC doesn't stop it. Only another PC does.
             if peer != nil || self.link == nil { self.verifiedPeer = peer }
@@ -342,14 +433,32 @@ final class OutboundFileSender: ObservableObject {
         }
     }
 
-    func restorePending(for peer: TrustedPeer, id: UUID? = nil) {
+    func restorePending(for peer: TrustedPeer, id: UUID? = nil, reference: OutboundTransferReference? = nil,
+                        requireAuthorization: Bool = false, completion: ((Bool) -> Void)? = nil) {
         queue.async {
-            guard self.link == nil else { return } // sending now: keep it
-            self.cleanUp()
-            guard let (batch, manifest) = Self.pending(for: peer, id: id) else {
-                self.publish(.failed, message: "This transfer is unavailable or open in another Porthole window.")
+            guard self.link == nil else {
+                DispatchQueue.main.async { completion?(false) }
                 return
             }
+            let requestedID = reference?.batchID ?? id
+            if let manifest = self.manifest, manifest.id == requestedID, manifest.destination.samePairing(as: peer),
+               (reference?.matches(manifest, requireAuthorization: requireAuthorization) ?? !requireAuthorization),
+               self.journalBatch?.isRevoked == false,
+               !TrustedPeerStore.isRevoked(peer, in: SavedPCStore.application.directory) {
+                DispatchQueue.main.async { completion?(true) }
+                return
+            }
+            guard !TrustedPeerStore.isRevoked(peer, in: SavedPCStore.application.directory),
+                  let (batch, manifest) = Self.pending(for: peer, id: requestedID),
+                  (reference?.matches(manifest, requireAuthorization: requireAuthorization) ?? !requireAuthorization) else {
+                if completion == nil {
+                    self.cleanUp()
+                    self.publish(.failed, message: "This transfer is unavailable or open in another Porthole window.")
+                }
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            self.cleanUp()
             self.journalBatch = batch
             self.manifest = manifest
             self.keepsPending = true
@@ -357,9 +466,11 @@ final class OutboundFileSender: ObservableObject {
             self.protocolVersion = manifest.version
             self.files = manifest.files.enumerated().map { index, file in
                 Item(id: file.id, url: batch.itemURL(named: file.name, index: index), name: file.name,
-                     bytes: file.bytes, digest: file.digest, sent: file.sent, source: file.source ?? .staged)
+                     bytes: file.bytes, digest: file.digest, sent: file.sent, source: file.source ?? .staged,
+                     sourceIdentity: file.sourceIdentity)
             }
-            self.publish(.failed, message: "")
+            self.publish(manifest.authorizedAt == nil ? .ready : .failed, message: "")
+            DispatchQueue.main.async { completion?(true) }
         }
     }
 
@@ -405,6 +516,7 @@ final class OutboundFileSender: ObservableObject {
                 return
             }
             manifest.version = version
+            if manifest.authorizedAt == nil { manifest.authorizedAt = Date() }
             do { try batch.save(manifest) }
             catch { self.fail("Unable to save the transfer state on this iPhone."); return }
             self.manifest = manifest
@@ -419,17 +531,14 @@ final class OutboundFileSender: ObservableObject {
             self.activeDone = 0
             self.rateBase = nil
             self.smoothedLeft = nil
-            let first = self.files[self.batch[0]].name
-            let more = self.batch.count - 1
-            BackgroundSend.shared.begin(title: "Sending to \(current.name)",
-                                        name: more > 0 ? "\(first) and \(more) more" : first) { [weak self] byPerson in
+            let token = self.generation
+            BackgroundSend.shared.begin(transferID: token.uuidString) { [weak self] byPerson in
                 // The stop button cancels; iOS giving up only pauses.
-                if byPerson { self?.cancel() } else { self?.pauseForBackground() }
+                if byPerson { self?.cancel(expected: token) } else { self?.pauseForBackground(expected: token) }
             }
             SendNotice.clear()
             self.onSaved = onSaved
             self.buffer = Data()
-            let token = self.generation
             let connection = TrustedPeerTransport.connection(to: current, port: 47733)
             self.link = connection
             self.publish(.sending, progress: 0, message: "Connecting to \(peer.name)…")
@@ -457,13 +566,22 @@ final class OutboundFileSender: ObservableObject {
         }
     }
 
-    func cancel() {
-        preparation.cancel()
-        // A Photo Library read may be waiting on Photos: let it go at once.
-        (reader as? PhotoBodyReader)?.close()
-        BackgroundSend.shared.finish(success: false)
+    func cancel(expected: UUID? = nil) {
+        if expected == nil {
+            preparation.cancel()
+            // A Photo Library read may be waiting on Photos: let it go at once.
+            (reader as? PhotoBodyReader)?.close()
+        }
         queue.async {
-            guard self.link != nil || !self.files.isEmpty else { return }
+            if let expected {
+                guard self.link != nil, self.generation == expected else { return }
+            }
+            let wasPreparing = self.preparationAttempt != nil
+            self.stopPreparation()
+            guard self.link != nil || !self.files.isEmpty else {
+                if wasPreparing { self.publish(.cancelled, message: "") }
+                return
+            }
             let uncertain = self.awaitingReceipt && !self.resumable
             self.stopConnection()
             self.dropUnsentOnPC()
@@ -486,10 +604,8 @@ final class OutboundFileSender: ObservableObject {
         queue.async {
             guard self.link != nil else { return }
             self.stopConnection()
-            BackgroundSend.shared.finish(success: false)
             self.publish(.failed, message: "")
-            guard !BackgroundSend.appInForeground else { return }
-            Self.notify(about: self.files.first(where: { !$0.sent })) { SendNotice.stopped(thumbnail: $0) }
+            self.announcePaused()
         }
     }
 
@@ -502,7 +618,6 @@ final class OutboundFileSender: ObservableObject {
     func discardPending() {
         preparation.cancel()
         (reader as? PhotoBodyReader)?.close()
-        BackgroundSend.shared.finish(success: false)
         queue.async {
             self.stopConnection()
             self.dropUnsentOnPC()
@@ -515,8 +630,10 @@ final class OutboundFileSender: ObservableObject {
     /// What reached the PC of the unsent files is deleted there, so nothing
     /// continues them later. Needs a PC that knows DROP (inbox 4).
     private func dropUnsentOnPC() {
-        guard let target = verifiedPeer ?? self.destination, target.receiveVersion >= 4,
-              target.channelTicket != nil else { return }
+        guard let destination else { return }
+        let current = verifiedPeer.flatMap { $0.samePairing(as: destination) ? $0 : nil }
+        let target = current ?? destination
+        guard target.receiveVersion >= 4, target.channelTicket != nil else { return }
         TransferDrop.send(files.filter { !$0.sent }.map(\.id), to: target)
     }
 
@@ -526,7 +643,7 @@ final class OutboundFileSender: ObservableObject {
             write(Data("DONE\n".utf8), token: token) {
                 self.readLine(token: token) { line in
                     guard line == "BYE" else { self.fail("The PC did not confirm the transfer session."); return }
-                    self.stopConnection()
+                    self.stopConnection(success: true)
                     self.publish(.sent, progress: 1, message: "")
                     self.announceSent()
                 }
@@ -537,6 +654,7 @@ final class OutboundFileSender: ObservableObject {
         activeIndex = batch[cursor]
         activeDone = 0
         bodyHash = protocolVersion == 4 ? SHA256() : nil
+        openedFileIdentity = nil
         do {
             // Picked for a newer PC and sent to an older one: it needs the
             // checksum first after all.
@@ -546,7 +664,15 @@ final class OutboundFileSender: ObservableObject {
                 file.digest = try TransferMeasure.measure(measuring, cancelled: { self.generation != token }).digest
                 files[batch[cursor]].digest = file.digest
             }
-            reader = try Self.reader(for: file)
+            let opened = try Self.reader(for: file)
+            if let opened = opened as? FileBodyReader {
+                let identity = try opened.identity()
+                guard identity.matches(expectedBytes: file.bytes, reviewed: file.sourceIdentity) else {
+                    throw TransferStaging.Failure.changed
+                }
+                openedFileIdentity = identity
+            }
+            reader = opened
         }
         catch { fail("\(file.name): \(error.localizedDescription)"); return }
         let ticket = file.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -682,7 +808,7 @@ final class OutboundFileSender: ObservableObject {
                     self.publish(.sending, progress: fraction, message: "")
                     let sent = ByteCountFormatter.string(fromByteCount: self.doneBytes + self.activeDone, countStyle: .file)
                     let total = ByteCountFormatter.string(fromByteCount: self.batchBytes, countStyle: .file)
-                    BackgroundSend.shared.update(fraction: fraction, name: file.name, amount: "\(sent) of \(total)")
+                    BackgroundSend.shared.update(transferID: token.uuidString, fraction: fraction, amount: "\(sent) of \(total)")
                 }
                 self.fill(cursor, token: token)
             }
@@ -707,14 +833,26 @@ final class OutboundFileSender: ObservableObject {
     private func finishBody(_ cursor: Int, token: UUID) {
         guard generation == token, link != nil else { return }
         let file = files[batch[cursor]]
-        reader = nil
         awaitingReceipt = true
         if let hash = bodyHash {
+            do {
+                guard let reader, try reader.read(upTo: 1).isEmpty else { throw TransferStaging.Failure.changed }
+                if let reader = reader as? FileBodyReader {
+                    guard try reader.identity().matches(expectedBytes: file.bytes, reviewed: openedFileIdentity) else {
+                        throw TransferStaging.Failure.changed
+                    }
+                }
+            } catch {
+                fail("\(file.name): \(error.localizedDescription)")
+                return
+            }
+            reader = nil
             bodyHash = nil
             let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
             write(Data("SUM \(hex)\n".utf8), token: token) { self.finishBody(cursor, token: token) }
             return
         }
+        reader = nil
         if let started = fileStartedAt {
             let seconds = max(0.001, Date().timeIntervalSince(started))
             let where_ = BackgroundSend.appInForeground ? "Porthole open" : "in the background"
@@ -798,7 +936,6 @@ final class OutboundFileSender: ObservableObject {
         let name = activeIndex.map { files[$0].name } ?? ""
         DiagnosticLog.note("send: \(name) cancelled on the PC")
         stopConnection()
-        BackgroundSend.shared.finish(success: false)
         try? journalBatch?.discard()
         journalBatch = nil
         DispatchQueue.main.async { self.pendingCount = 0 }
@@ -815,8 +952,11 @@ final class OutboundFileSender: ObservableObject {
         queue.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func stopConnection() {
-        if link != nil, (manifest?.pendingCount ?? 0) > 0 { journalBatch?.markInterrupted() }
+    private func stopConnection(success: Bool = false) {
+        if link != nil {
+            if (manifest?.pendingCount ?? 0) > 0 { journalBatch?.markInterrupted() }
+            BackgroundSend.shared.finish(transferID: generation.uuidString, success: success)
+        }
         generation = UUID()
         timer?.cancel(); timer = nil
         link?.cancel(); link = nil
@@ -825,6 +965,7 @@ final class OutboundFileSender: ObservableObject {
         buffer = Data()
         awaitingReceipt = false
         bodyHash = nil
+        openedFileIdentity = nil
         unread = 0
         inFlight = 0
         fileStartedAt = nil
@@ -833,13 +974,17 @@ final class OutboundFileSender: ObservableObject {
     }
 
     private func checkRevocation() -> Bool {
-        guard journalBatch?.isRevoked == true else { return true }
+        let pairingRevoked = destination.map {
+            TrustedPeerStore.isRevoked($0, in: SavedPCStore.application.directory)
+        } ?? false
+        guard pairingRevoked || journalBatch?.isRevoked == true else { return true }
         cleanUp(discard: true)
         publish(.failed, message: "This transfer was removed when its PC was forgotten.")
         return false
     }
 
     private func cleanUp(discard: Bool = false) {
+        stopPreparation()
         stopConnection()
         if discard || !keepsPending || (manifest?.pendingCount ?? 0) == 0 { try? journalBatch?.discard() }
         journalBatch = nil
@@ -855,8 +1000,7 @@ final class OutboundFileSender: ObservableObject {
     private func fail(_ text: String) {
         let uncertain = awaitingReceipt && !resumable
         let wasSending = link != nil
-        stopConnection()
-        BackgroundSend.shared.finish(success: false)
+        stopConnection(success: !files.isEmpty && files.allSatisfy(\.sent))
         if wasSending, !files.allSatisfy(\.sent) { announcePaused() }
         if !files.isEmpty, files.allSatisfy(\.sent) {
             publish(.sent, progress: 1, message: "All files were saved on your PC. The transfer connection closed.")
@@ -906,18 +1050,17 @@ final class OutboundFileSender: ObservableObject {
     }
 
     /// iOS stopped the background work: pause, ready to continue.
-    private func pauseForBackground() {
+    private func pauseForBackground(expected token: UUID) {
         queue.async {
-            guard self.link != nil else { return }
+            guard self.link != nil, self.generation == token else { return }
             self.stopConnection()
             self.publish(.failed, message: "")
-            Self.notify(about: self.files.first(where: { !$0.sent })) { SendNotice.stopped(thumbnail: $0) }
+            self.announcePaused()
         }
     }
 
     private func announceSent() {
         if let destination { ShareRecipientSuggestions.donate(to: destination) }
-        BackgroundSend.shared.finish(success: true)
         guard !BackgroundSend.appInForeground,
               let first = batch.first.flatMap({ files.indices.contains($0) ? files[$0] : nil }) ?? files.first else { return }
         let pc = destination?.name ?? "your PC"
@@ -926,9 +1069,9 @@ final class OutboundFileSender: ObservableObject {
     }
 
     private func announcePaused() {
-        guard !BackgroundSend.appInForeground else { return }
-        let pc = destination?.name ?? "Your PC"
-        Self.notify(about: files.first(where: { !$0.sent })) { SendNotice.paused(pc: pc, thumbnail: $0) }
+        guard !BackgroundSend.appInForeground, let manifest, manifest.authorizedAt != nil,
+              manifest.pendingCount > 0 else { return }
+        SendNotice.paused(OutboundTransferReference(batchID: manifest.id, destination: manifest.destination))
     }
 
     /// Posts with the item's thumbnail, made off the sending queue. Nothing,
@@ -947,21 +1090,18 @@ final class OutboundFileSender: ObservableObject {
         var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
     }
 
-    private final class PreparationCancellation {
+    private final class ProviderOutcome {
         private let lock = NSLock()
-        private var id = UUID()
+        private var result: Result<Item, Error>?
 
-        func begin() -> UUID {
+        func set(_ result: Result<Item, Error>) {
             lock.lock(); defer { lock.unlock() }
-            id = UUID()
-            return id
+            self.result = result
         }
 
-        func cancel() { _ = begin() }
-
-        func isCancelled(_ attempt: UUID) -> Bool {
+        func get() -> Result<Item, Error>? {
             lock.lock(); defer { lock.unlock() }
-            return id != attempt
+            return result
         }
     }
 }

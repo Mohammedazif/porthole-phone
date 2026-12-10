@@ -145,12 +145,25 @@ require(store.update { _ = $0.rename(homeID, to: "Home") }?.pc(homeID)?.name == 
 let file = root.appendingPathComponent("pcs.json")
 try! Data("{not json".utf8).write(to: file)
 let damaged = store.load { (legacy, authorization) }
-require(!damaged.persisted && damaged.registry.selected == homeID && store.update({ _ in }) == nil &&
+require(damaged.failure == .unreadable && damaged.registry.selected == homeID && store.update({ _ in }) == nil &&
         (try? Data(contentsOf: file)) == Data("{not json".utf8), "A damaged list is kept, not overwritten")
-var newer = SavedPCRegistry()
-newer.version = SavedPCRegistry.currentVersion + 1
-try! JSONEncoder().encode(newer).write(to: file)
-require(store.read() == nil && store.update({ _ in }) == nil, "A newer list is left for the newer version")
+let newer = Data("{\"version\":\(SavedPCRegistry.currentVersion + 1),\"unknownShape\":[1,2,3]}".utf8)
+try! newer.write(to: file)
+let fromNewer = store.load { (legacy, authorization) }
+var mutated = false
+require(fromNewer.failure == .newerVersion && fromNewer.registry.selected == homeID && store.read() == nil &&
+        store.update({ _ in mutated = true }) == nil && !mutated && (try? Data(contentsOf: file)) == newer,
+        "A future registry stays byte-for-byte intact through launch and mutation")
 try! FileManager.default.removeItem(at: file)
 require(store.read() == nil, "No list yet")
+try! FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+require(store.load { (legacy, authorization) }.failure == .unavailable && store.update { _ in } == nil,
+        "An existing store that cannot be read is never treated as missing")
+
+require(!TrustedPeerStore.isRevoked(home, in: root), "A missing revocation marker leaves a valid pairing available")
+require(TrustedPeerStore.revoke(home, in: root), "Revocation survives losing the registry update")
+require(TrustedPeerStore.isRevoked(home.newSession(host: "192.168.1.22"), in: root),
+        "Revocation covers every session of the exact pairing and pin")
+require(!TrustedPeerStore.isRevoked(work, in: root) && !TrustedPeerStore.isRevoked(repaired, in: root),
+        "Another pairing or a fresh pairing with the same PC stays available")
 print("Saved PCs: remember, rename, select, grants, forget, limit, migration and storage passed")

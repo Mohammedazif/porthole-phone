@@ -45,6 +45,9 @@ swiftc -swift-version 5 \
     "$task_root/Shared/SavedPCConnection.swift" \
     "$task_root/Shared/OutboundTransferJournal.swift" \
     "$task_root/Shared/TransferSource.swift" \
+    "$task_root/Shared/TransferPreparation.swift" \
+    "$task_root/Shared/FileNotificationPreference.swift" \
+    "$task_root/PortholePull/OriginalPhotoOffer.swift" \
     "$task_root/PortholePull/ShareReceiptJournal.swift" \
     "$task_root/PortholePull/ReceivedFileStorage.swift" \
     "$task_root/PortholePull/TransferStaging.swift" \

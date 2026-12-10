@@ -14,13 +14,14 @@ struct TransferActivityAttributes: ActivityAttributes {
         var amount: String
     }
 
-    /// "Sending to UNKNOWN" or "Receiving from UNKNOWN".
+    /// A generic label for Lock Screen progress.
     var title: String
     var incoming: Bool
+    var presentationID: String? = nil
 }
 
 extension Notification.Name {
-    /// The Live Activity's Stop button; userInfo["incoming"] says which one.
+    /// The Live Activity's Stop button identifies a single presentation.
     static let portholeStopTransfer = Notification.Name("porthole.stopTransfer")
 }
 
@@ -33,16 +34,20 @@ struct StopTransferIntent: LiveActivityIntent {
 
     @Parameter(title: "Receiving")
     var incoming: Bool
+    @Parameter(title: "Transfer")
+    var presentationID: String
 
     init() {}
 
-    init(incoming: Bool) {
+    init(incoming: Bool, presentationID: String) {
         self.incoming = incoming
+        self.presentationID = presentationID
     }
 
     func perform() async throws -> some IntentResult {
         await MainActor.run {
-            NotificationCenter.default.post(name: .portholeStopTransfer, object: nil, userInfo: ["incoming": incoming])
+            NotificationCenter.default.post(name: .portholeStopTransfer, object: nil,
+                                            userInfo: ["incoming": incoming, "presentationID": presentationID])
         }
         return .result()
     }

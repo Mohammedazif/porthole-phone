@@ -406,7 +406,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if let lastReport, lastReport.phase == phase, lastReport.message == message, lastReport.audioSent == audioSent,
            now < lastReport.time + .seconds(2) { return }
         lastReport = (phase, message, audioSent, now)
-        TrustedPeerStore.publishBroadcast(peer: peer, phase: phase, message: message, audioSent: audioSent)
+        TrustedPeerStore.publishBroadcast(peer: peer, phase: phase, message: message, audioSent: audioSent,
+                                          sessionID: connectionID)
     }
 
     private func stopRequestedBroadcast() {

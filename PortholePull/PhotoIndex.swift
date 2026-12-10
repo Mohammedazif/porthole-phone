@@ -135,6 +135,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         }
         if !ready { status = "Checking photo library" }
         lock.lock()
+        libraryGeneration += 1
         let generation = libraryGeneration
         lock.unlock()
         indexQueue.async {
@@ -155,7 +156,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         fitKey = ""
         fitCells.removeAll()
         if access != .authorized && access != .limited {
-            for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName] {
+            for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName, Self.legacyTokenName] {
                 if let url = Self.cacheURL(name) { try? FileManager.default.removeItem(at: url) }
             }
         }
@@ -917,7 +918,8 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
 
     // MARK: Opening with the saved index, then only what changed
 
-    fileprivate static let tokenName = "photo-index-token.bin"
+    fileprivate static let tokenName = "photo-index-token-v2.bin"
+    private static let legacyTokenName = "photo-index-token.bin"
 
     private var videoCount: Int {
         lock.lock()
@@ -978,9 +980,26 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         return try? NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: data)
     }
 
-    private func saveToken(_ token: PHPersistentChangeToken, generation: Int) {
+    /// Remove the previous commit marker before changing either backing cache.
+    private func beginCacheUpdate(generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isCurrentLocked(generation), let url = Self.cacheURL(Self.tokenName) else { return false }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func saveToken(_ token: PHPersistentChangeToken, generation: Int, movieGeneration: Int) {
         guard let data = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true) else { return }
-        writeCache(Self.tokenName, generation: generation) { writer in try writer.append(Array(data)) }
+        _ = writeCache(Self.tokenName, generation: generation, movieGeneration: movieGeneration) { writer in
+            try writer.append(Array(data))
+        }
     }
 
     private struct LibraryChanges {
@@ -1053,8 +1072,16 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             if stopped { return false }
         }
         // New items are the newest: they go first, where matching looks first.
-        nextPhotos = Array((newPhotos + nextPhotos).prefix(Self.maxPhotoEntries))
-        nextVideos = Array((newVideos + nextVideos).prefix(Self.maxVideoEntries))
+        var photoPixels = 0
+        nextPhotos = Array((newPhotos + nextPhotos).prefix(Self.maxPhotoEntries).prefix { entry in
+            photoPixels += entry.luma.count
+            return photoPixels <= Self.photoPixelBudget
+        })
+        var videoPixels = 0
+        nextVideos = Array((newVideos + nextVideos).prefix(Self.maxVideoEntries).prefix { entry in
+            videoPixels += entry.frames.reduce(0) { $0 + $1.pixels.count }
+            return videoPixels <= Self.videoPixelBudget
+        })
         lock.lock()
         let accepted = isCurrentLocked(generation)
         if accepted {
@@ -1068,9 +1095,11 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let movieGeneration = videoGeneration
         lock.unlock()
         guard accepted else { return false }
-        savePhotoCache(nextPhotos, generation: generation)
-        saveVideoCache(nextVideos, generation: generation, movieGeneration: movieGeneration)
-        saveToken(token, generation: generation)
+        if beginCacheUpdate(generation: generation),
+           savePhotoCache(nextPhotos, generation: generation),
+           saveVideoCache(nextVideos, generation: generation, movieGeneration: movieGeneration) {
+            saveToken(token, generation: generation, movieGeneration: movieGeneration)
+        }
         let count = nextPhotos.count, videoCount = nextVideos.count
         DispatchQueue.main.async {
             guard self.isCurrent(generation) else { return }
@@ -1144,11 +1173,16 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let oldIDs = Set(previous.keys)
         group.notify(queue: indexQueue) {
             let (finished, sampledNew) = results.finish()
-            if diskCache, self.isCurrent(generation),
-               sampledNew > 0 || Set(finished.map(\.localIdentifier)) != oldIDs {
-                self.savePhotoCache(finished, generation: generation)
+            let canWrite = diskCache && self.beginCacheUpdate(generation: generation)
+            let committedToken: PHPersistentChangeToken?
+            if canWrite && access == .authorized {
+                committedToken = self.savePhotoCache(finished, generation: generation) ? startToken : nil
+            } else {
+                committedToken = nil
+                if canWrite, sampledNew > 0 || Set(finished.map(\.localIdentifier)) != oldIDs {
+                    _ = self.savePhotoCache(finished, generation: generation)
+                }
             }
-            if diskCache { self.saveToken(startToken, generation: generation) }
             DispatchQueue.main.async {
                 self.lock.lock()
                 let accepted = self.isCurrentLocked(generation)
@@ -1164,7 +1198,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                     self.status = total == 0 ? "No accessible media in the photo library"
                         : Self.readyStatus(photos: finished.count, videos: self.videoCount)
                     self.indexVideos(photoCount: finished.count, generation: generation,
-                                     movieGeneration: movieGeneration, diskCache: diskCache)
+                                     movieGeneration: movieGeneration, diskCache: canWrite, token: committedToken)
                 }
                 self.finishIndex()
             }
@@ -1181,7 +1215,8 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         }
     }
 
-    private func indexVideos(photoCount: Int, generation: Int, movieGeneration: Int, diskCache: Bool) {
+    private func indexVideos(photoCount: Int, generation: Int, movieGeneration: Int, diskCache: Bool,
+                             token: PHPersistentChangeToken?) {
         lock.lock()
         guard isCurrentLocked(generation), videoGeneration == movieGeneration else {
             lock.unlock()
@@ -1271,8 +1306,11 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 }
                 self.lock.unlock()
             }
-            if diskCache, sampledNew || Set(built.map(\.localIdentifier)) != Set(cache.keys) {
-                self.saveVideoCache(built, generation: generation, movieGeneration: movieGeneration)
+            if diskCache, token != nil || sampledNew || Set(built.map(\.localIdentifier)) != Set(cache.keys) {
+                let saved = self.saveVideoCache(built, generation: generation, movieGeneration: movieGeneration)
+                if saved, let token, !timedOut {
+                    self.saveToken(token, generation: generation, movieGeneration: movieGeneration)
+                }
             }
             DiagnosticLog.note("photo index: \(photoCount) items; \(built.count) of \(total) videos analyzed" +
                                (timedOut ? ", more next" : ""))
@@ -1289,7 +1327,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                     let next = self.videoGeneration
                     self.lock.unlock()
                     self.indexVideos(photoCount: photoCount, generation: generation, movieGeneration: next,
-                                     diskCache: diskCache)
+                                     diskCache: diskCache, token: token)
                 }
             }
         }
@@ -1325,8 +1363,12 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     func clearDiskCache() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        // Work started before this request cannot republish the deleted cache.
+        libraryGeneration += 1
+        videoGeneration += 1
+        videoScanLibraryGeneration = nil
         var cleared = true
-        for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName] {
+        for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName, Self.legacyTokenName] {
             guard let url = Self.cacheURL(name), FileManager.default.fileExists(atPath: url.path) else { continue }
             do { try FileManager.default.removeItem(at: url) }
             catch { cleared = false }
@@ -1394,8 +1436,8 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     }
 
     private func writeCache(_ name: String, generation: Int, movieGeneration: Int? = nil,
-                            build: (inout CacheWriter) throws -> Void) {
-        guard isCurrent(generation), let url = Self.cacheURL(name) else { return }
+                            build: (inout CacheWriter) throws -> Void) -> Bool {
+        guard isCurrent(generation), let url = Self.cacheURL(name) else { return false }
         let files = FileManager.default
         let directory = url.deletingLastPathComponent()
         let temp = directory.appendingPathComponent(".porthole-index-\(UUID()).tmp")
@@ -1403,7 +1445,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         do {
             try files.createDirectory(at: directory, withIntermediateDirectories: true)
             guard files.createFile(atPath: temp.path, contents: nil,
-                                   attributes: [.protectionKey: FileProtectionType.complete]) else { return }
+                                   attributes: [.protectionKey: FileProtectionType.complete]) else { return false }
             let handle = try FileHandle(forWritingTo: temp)
             do {
                 var writer = CacheWriter(handle: handle)
@@ -1412,26 +1454,28 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 try handle.close()
             } catch {
                 try? handle.close()
-                return
+                return false
             }
             lock.lock()
             defer { lock.unlock() }
             guard isCurrentLocked(generation), libraryAccess == .authorized || libraryAccess == .limited,
-                  movieGeneration.map({ $0 == videoGeneration }) ?? true else { return }
+                  movieGeneration.map({ $0 == videoGeneration }) ?? true else { return false }
             if files.fileExists(atPath: url.path) {
                 _ = try files.replaceItemAt(url, withItemAt: temp)
             } else {
                 try files.moveItem(at: temp, to: url)
             }
+            return true
         } catch {
             // A cache write is optional. Never replace the last valid index
             // with a partially generated file.
+            return false
         }
     }
 
-    private func savePhotoCache(_ entries: [IndexedPhoto], generation: Int) {
+    private func savePhotoCache(_ entries: [IndexedPhoto], generation: Int) -> Bool {
         let valid = entries.filter { $0.localIdentifier.utf8.count <= 1024 }
-        writeCache("photo-index-v2.bin", generation: generation) { writer in
+        return writeCache("photo-index-v2.bin", generation: generation) { writer in
             try writer.append(Array("PHI2".utf8))
             writer.number(UInt32(valid.count))
             for (index, photo) in valid.enumerated() {
@@ -1472,9 +1516,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         return reader.offset == reader.data.count ? result : []
     }
 
-    private func saveVideoCache(_ entries: [VideoEntry], generation: Int, movieGeneration: Int) {
+    private func saveVideoCache(_ entries: [VideoEntry], generation: Int, movieGeneration: Int) -> Bool {
         let valid = entries.filter { $0.localIdentifier.utf8.count <= 1024 }
-        writeCache("video-frames-v2.bin", generation: generation, movieGeneration: movieGeneration) { writer in
+        return writeCache("video-frames-v2.bin", generation: generation, movieGeneration: movieGeneration) { writer in
             try writer.append(Array("PVF2".utf8))
             writer.number(UInt32(valid.count))
             for (index, entry) in valid.enumerated() {

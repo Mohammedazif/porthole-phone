@@ -19,7 +19,14 @@ require(TrustedPeer.computerName("\u{3164}") == "\u{3164}" && TrustedPeer.comput
         "Keep names made of blank-looking characters")
 require(TrustedPeer.computerName("") == nil && TrustedPeer.computerName(nil) == nil, "No name is not a name")
 let standardGroup = "group.local.porthole.pull"
+require(!PortholeAppGroup.isInstallerConfiguration(explicit: false, installerGroups: [],
+                                                 signedGroups: [standardGroup, standardGroup + ".widgets"],
+                                                 inferredGroup: nil),
+        "A native companion and Widget group must remain separate")
 let profileGroup = standardGroup + ".A1B2C3D4E5"
+require(PortholeAppGroup.isInstallerConfiguration(explicit: false, installerGroups: [],
+                                                signedGroups: [profileGroup], inferredGroup: profileGroup),
+        "An inferred installer group must be the exact group for the signed app")
 let xml = try PropertyListSerialization.data(
     fromPropertyList: ["Entitlements": ["com.apple.security.application-groups": [profileGroup]]],
     format: .xml, options: 0)
@@ -69,6 +76,48 @@ require(PairedChannelAuthorization(peer: firstPeer, ticket: "malformed") == nil,
         "Reject an invalid Share credential")
 require(!replacement.samePairing(as: firstPeer), "Explicit pairing has a new authorization identity")
 require(replacement.credentialProfile != firstPeer.credentialProfile, "Explicit pairing cannot reuse the previous credential")
+let screen = UUID()
+let offer = OriginalPhotoOffer(peer: firstPeer, assetIDs: ["reviewed-photo"], screenSessionID: screen)
+let later = OriginalPhotoOffer(peer: firstPeer, assetIDs: offer.assetIDs, screenSessionID: screen)
+require(offer.permits("reviewed-photo", offerID: offer.id, transportID: firstPeer.id, screenID: screen) &&
+        !later.permits("reviewed-photo", offerID: offer.id, transportID: firstPeer.id, screenID: screen) &&
+        !offer.permits("another-photo", offerID: offer.id, transportID: firstPeer.id, screenID: screen) &&
+        !offer.permits("reviewed-photo", offerID: offer.id, transportID: newSession.id, screenID: screen) &&
+        !offer.permits("reviewed-photo", offerID: offer.id, transportID: firstPeer.id, screenID: UUID()),
+        "Original approval belongs to the exact offer, mate, candidate and screen session")
+require(offer.permits("reviewed-photo", offerID: offer.id, transportID: firstPeer.id, screenID: screen,
+                      now: offer.expiresAt.advanced(by: .nanoseconds(-1))) &&
+        !offer.permits("reviewed-photo", offerID: offer.id, transportID: firstPeer.id, screenID: screen,
+                       now: offer.expiresAt),
+        "An offer expires at its deadline before the UI timeout executes")
+let publishedAt = Date()
+let broadcast = TrustedBroadcastStatus(peerID: firstPeer.stableID, phase: .live, message: nil,
+                                       updatedAt: publishedAt, audioSent: false, sessionID: screen)
+require(broadcast.liveSession(for: newSession, now: publishedAt) == screen &&
+        broadcast.liveSession(for: replacement, now: publishedAt) == nil &&
+        broadcast.liveSession(for: firstPeer, now: publishedAt.addingTimeInterval(8)) == nil,
+        "A live screen session belongs to its pairing and expires without updates")
+let restriction = BroadcastInputRestriction(pairingID: firstPeer.stableID, fingerprint: firstPeer.fingerprint,
+                                            commandID: "restrict", deadline: publishedAt.addingTimeInterval(1))
+require(!restriction.requiresStop(for: firstPeer, now: publishedAt) &&
+        restriction.requiresStop(for: newSession, now: publishedAt.addingTimeInterval(1)) &&
+        !restriction.requiresStop(for: replacement, now: publishedAt.addingTimeInterval(1)),
+        "An unacknowledged restrictive input deadline stops only its pairing's Broadcast")
+
+let preparation = TransferPreparation()
+let blocked = preparation.begin()
+var cancellations = 0
+require(preparation.track(blocked) { cancellations += 1 }, "Track the provider for the active preparation")
+let nextPreparation = preparation.begin()
+require(preparation.isCancelled(blocked) && cancellations == 1 && !preparation.isCancelled(nextPreparation),
+        "A new selection cancels the blocked provider")
+require(!preparation.track(blocked) { cancellations += 1 } && cancellations == 2,
+        "A late provider handle is canceled immediately")
+preparation.cancel(blocked)
+require(!preparation.isCancelled(nextPreparation), "A stale cancellation cannot cancel a new selection")
+require(preparation.track(nextPreparation) { cancellations += 1 }, "Track the replacement provider")
+preparation.cancel()
+require(cancellations == 3 && preparation.isCancelled(nextPreparation), "Cancel the current provider once")
 require(IncomingTransfer.chunkLength("CHUNK 65536", remaining: 65536) == 65536, "Accept a full interleaved chunk")
 require(IncomingTransfer.chunkLength("CHUNK 65537", remaining: 65537) == nil, "Reject oversized chunks")
 require(IncomingTransfer.chunkLength("CHUNK 1", remaining: 0) == nil, "Reject chunks beyond declared size")
@@ -183,6 +232,59 @@ let outgoingID = UUID()
 let batch = OutboundTransferManifest(id: lease!.id, destination: firstPeer.remembered,
                                     files: [.init(id: outgoingID, name: "Report.pdf", bytes: 10, digest: pin, sent: false)],
                                     version: 3)
+let reference = OutboundTransferReference(batchID: batch.id, destination: firstPeer)
+require(OutboundTransferReference(notification: reference.notification) == reference &&
+        OutboundTransferReference(notification: ["porthole.send.batch": batch.id.uuidString]) == nil,
+        "Resume notices require the exact batch, pairing and pin")
+require(reference.belongs(to: newSession) && !reference.belongs(to: replacement) &&
+        !reference.matches(batch, requireAuthorization: true) && reference.matches(batch, requireAuthorization: false),
+        "A draft can be manually reviewed but cannot satisfy a paused-send notice")
+var authorizedBatch = batch
+authorizedBatch.authorizedAt = Date()
+require(reference.matches(authorizedBatch, requireAuthorization: true) &&
+        !OutboundTransferReference(batchID: UUID(), destination: firstPeer)
+            .matches(authorizedBatch, requireAuthorization: true),
+        "An authorized batch cannot satisfy a notice about another batch")
+
+let handoffs = root.appendingPathComponent("handoff-fixtures")
+try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true)
+let review = ShareHandoff(id: UUID(), date: Date(), destination: firstPeer.remembered, batchID: batch.id,
+                          items: [.init(name: "Unavailable.mov", bytes: nil)])
+let anotherReview = ShareHandoff(id: UUID(), date: Date().addingTimeInterval(1),
+                                 destination: replacement.remembered, batchID: nil,
+                                 items: [.init(name: "Unavailable.mov", bytes: nil)])
+try ShareHandoff.save(review, in: handoffs)
+try ShareHandoff.save(anotherReview, in: handoffs)
+require(ShareHandoff.load(in: handoffs, id: review.id) == review &&
+        ShareHandoff.load(in: handoffs, id: review.id, for: replacement) == nil &&
+        ShareHandoff.load(in: handoffs, for: newSession) == review,
+        "A Share handoff retains the exact batch and cannot follow another PC or reused filename")
+ShareHandoff.clear(id: review.id, in: handoffs)
+require(ShareHandoff.load(in: handoffs, id: review.id) == nil &&
+        ShareHandoff.load(in: handoffs, id: anotherReview.id) == anotherReview,
+        "Clearing one Share review leaves any newer review intact")
+
+require(!FileNotificationPreference.allowsShareNotification(in: handoffs), "Missing shared notification policy defaults off")
+try FileNotificationPreference.save(true, in: handoffs)
+require(FileNotificationPreference.allowsShareNotification(in: handoffs), "Share reads the app's true notification choice")
+try FileNotificationPreference.save(false, in: handoffs)
+require(!FileNotificationPreference.allowsShareNotification(in: handoffs), "Share reads the app's false notification choice")
+
+let original = handoffs.appendingPathComponent("Reviewed.txt")
+try Data("item".utf8).write(to: original)
+let originalReader = try FileBodyReader(url: original)
+let reviewedIdentity = try originalReader.identity()
+require(reviewedIdentity.matches(expectedBytes: 4, reviewed: reviewedIdentity), "An unchanged file remains eligible")
+try Data("edited".utf8).write(to: original)
+require(try !originalReader.identity().matches(expectedBytes: 4, reviewed: reviewedIdentity),
+        "A file growing after review cannot match the earlier size")
+originalReader.close()
+try Data("same".utf8).write(to: original, options: .atomic)
+let replacementReader = try FileBodyReader(url: original)
+require(try !replacementReader.identity().matches(expectedBytes: 4, reviewed: reviewedIdentity),
+        "A same-size replacement cannot match the reviewed file identity")
+replacementReader.close()
+
 try lease!.save(batch)
 require(outbound.openPending(for: firstPeer) == nil, "The Share and main app cannot claim the same pending batch")
 lease = nil

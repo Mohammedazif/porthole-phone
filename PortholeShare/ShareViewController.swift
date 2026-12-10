@@ -221,15 +221,20 @@ final class ShareViewController: UIViewController {
         card.accessibilityViewIsModal = true
         card.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(card)
-        let grabber = UIView()
-        grabber.backgroundColor = .tertiaryLabel
-        grabber.layer.cornerRadius = 2.5
+        let grabber = UIButton(type: .custom)
         grabber.isAccessibilityElement = true
         grabber.accessibilityLabel = "Resize"
         grabber.accessibilityTraits = .button
         grabber.accessibilityHint = "Shows the sheet at full or half height."
+        grabber.addTarget(self, action: #selector(toggleCard), for: .touchUpInside)
         grabber.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(grabber)
+        let handle = UIView()
+        handle.backgroundColor = .tertiaryLabel
+        handle.layer.cornerRadius = 2.5
+        handle.isUserInteractionEnabled = false
+        handle.translatesAutoresizingMaskIntoConstraints = false
+        grabber.addSubview(handle)
         titleLabel.text = "Send to PC"
         titleLabel.font = UIFontMetrics(forTextStyle: .headline).scaledFont(for: .systemFont(ofSize: 17, weight: .semibold))
         titleLabel.adjustsFontForContentSizeCategory = true
@@ -352,7 +357,6 @@ final class ShareViewController: UIViewController {
         for handle in [grabber, header] as [UIView] {
             handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragCard(_:))))
         }
-        grabber.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleCard)))
         let top = card.topAnchor.constraint(equalTo: view.topAnchor)
         cardTop = top
         let safe = view.safeAreaLayoutGuide
@@ -365,11 +369,15 @@ final class ShareViewController: UIViewController {
             card.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             card.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            grabber.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            grabber.topAnchor.constraint(equalTo: card.topAnchor),
             grabber.centerXAnchor.constraint(equalTo: card.centerXAnchor),
-            grabber.widthAnchor.constraint(equalToConstant: 36),
-            grabber.heightAnchor.constraint(equalToConstant: 5),
-            body.topAnchor.constraint(equalTo: grabber.bottomAnchor, constant: 10),
+            grabber.widthAnchor.constraint(equalToConstant: 60),
+            grabber.heightAnchor.constraint(equalToConstant: 44),
+            handle.centerXAnchor.constraint(equalTo: grabber.centerXAnchor),
+            handle.centerYAnchor.constraint(equalTo: grabber.centerYAnchor),
+            handle.widthAnchor.constraint(equalToConstant: 36),
+            handle.heightAnchor.constraint(equalToConstant: 5),
+            body.topAnchor.constraint(equalTo: grabber.bottomAnchor),
             body.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
             body.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
             body.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
@@ -496,9 +504,9 @@ final class ShareViewController: UIViewController {
                                          self.configureButton(title, enabled: true)
                                          self.updateDestinationMenu()
                                      })
-        transfer.onHandoff = { [weak self] handoffs in
+        transfer.onHandoff = { [weak self] handoffs, prepared in
             guard let self, self.reviewToken == token else { return }
-            self.presentHandoff(handoffs)
+            self.presentHandoff(handoffs, prepared: prepared)
         }
         self.transfer = transfer
         let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
@@ -690,8 +698,7 @@ final class ShareViewController: UIViewController {
         return holder
     }
 
-    /// Photos or videos too large to copy here: offer to send them with Porthole.
-    private func presentHandoff(_ items: [ShareTransfer.Handoff]) {
+    private func presentHandoff(_ items: [ShareTransfer.Handoff], prepared: Int) {
         guard !closing else { return }
         for (index, item) in items.enumerated() {
             let name = UILabel()
@@ -725,18 +732,14 @@ final class ShareViewController: UIViewController {
                 fileStack.addArrangedSubview(inset)
             }
         }
-        let videos = ["mov", "mp4", "m4v", "hevc"]
-        let allVideos = items.allSatisfy { videos.contains(($0.name as NSString).pathExtension.lowercased()) }
-        if items.count == 1 {
-            noticeTitle.text = allVideos ? "This video is too large to send from here" : "This item is too large to send from here"
-        } else {
-            noticeTitle.text = "These items are too large to send from here"
-        }
-        noticeBody.text = "You can leave Porthole while it sends."
+        noticeTitle.text = items.count == 1 ? "Select this item again in Porthole" : "Select these items again in Porthole"
+        noticeBody.text = prepared > 0
+            ? "Porthole will keep the \(prepared) prepared items for \(chosen?.name ?? "this PC") so you can review them there."
+            : "Open Porthole and use Send to choose these items again."
         notice.isHidden = false
         status.text = "Paired PC"
         handingOff = true
-        configureButton("Send with Porthole", enabled: true)
+        configureButton("Save for Porthole", enabled: true)
         UIAccessibility.post(notification: .announcement, argument: noticeTitle.text)
     }
 
@@ -762,12 +765,11 @@ private final class ShareTransfer {
         var id = UUID()
         var generatedName = false
         var source: TransferSource = .staged
-        var isMedia = false
+        var sourceIdentity: TransferFileIdentity? = nil
         var ticket: String { id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     }
 
-    /// A photo or video that doesn't fit as a copy here: Porthole sends it
-    /// from the Photo Library instead.
+    /// An item its provider could not prepare in the Share extension.
     struct Handoff {
         let name: String
         let bytes: Int64?
@@ -800,7 +802,7 @@ private final class ShareTransfer {
     private let onStatus: @MainActor (String, Double?, Bool) -> Void
     private let onSaved: @MainActor (Int) -> Void
     private let onAction: @MainActor (String, Bool) -> Void
-    var onHandoff: (@MainActor ([Handoff]) -> Void)?
+    var onHandoff: (@MainActor ([Handoff], Int) -> Void)?
     private var handoffs: [Handoff] = []
     /// Files app originals read in place, kept open while the sheet is.
     private var scopedURLs: [URL] = []
@@ -810,6 +812,7 @@ private final class ShareTransfer {
     private var savedPCSearch: SavedPCConnection?
     private var deadline: DispatchWorkItem?
     private var activeHandle: FileHandle?
+    private var openedFileIdentity: TransferFileIdentity?
     /// Version 4: the checksum of the file being sent, taken as it goes.
     private var bodyHash: SHA256?
     private var files: [Item] = []
@@ -863,6 +866,7 @@ private final class ShareTransfer {
             }
             self.sendStarted = true
             manifest.version = version
+            if manifest.authorizedAt == nil { manifest.authorizedAt = Date() }
             do { try batch.save(manifest) }
             catch { self.fail("Unable to save the transfer state on this iPhone."); return }
             self.manifest = manifest
@@ -888,24 +892,28 @@ private final class ShareTransfer {
         preparation.cancel()
         queue.async {
             let sending = self.connection != nil && !self.stopped && (self.manifest?.pendingCount ?? 0) > 0
-            let next = self.files.indices.first { !self.acknowledged.contains($0) }.map { self.files[$0].name }
-            let batchID = self.journalBatch?.id
+            let reference = self.noticeReference
             if !self.sendStarted {
                 try? self.journalBatch?.discard()
                 self.journalBatch = nil
             }
             self.stop()
-            guard sending, let next, let batchID else { return }
-            Self.postPaused(next, batchID: batchID)
+            if sending, let reference { Self.postPaused(reference) }
         }
     }
 
-    private static func postPaused(_ next: String, batchID: UUID) {
+    private var noticeReference: OutboundTransferReference? {
+        guard let manifest, manifest.authorizedAt != nil, manifest.pendingCount > 0 else { return nil }
+        return OutboundTransferReference(batchID: manifest.id, destination: manifest.destination)
+    }
+
+    private static func postPaused(_ reference: OutboundTransferReference) {
+        guard FileNotificationPreference.allowsShareNotification() else { return }
         let content = UNMutableNotificationContent()
         content.title = "Sending paused"
-        content.body = "Tap to continue sending \(next) in Porthole."
+        content.body = "Open Porthole to review the remaining files."
         content.sound = .default
-        content.userInfo = ["porthole.send": "resume", "porthole.send.batch": batchID.uuidString]
+        content.userInfo = reference.notification.merging(["porthole.send": "resume"]) { _, action in action }
         content.threadIdentifier = "porthole.send"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.send.resume",
                                                                     content: content, trigger: nil))
@@ -924,14 +932,11 @@ private final class ShareTransfer {
             ProcessInfo.processInfo.performExpiringActivity(withReason: "Sending files to the PC") { expired in
                 if expired {
                     self.queue.sync {
-                        guard self.awayWait === wait, !self.stopped,
-                              let batchID = self.journalBatch?.id,
-                              let next = self.files.indices.first(where: { !self.acknowledged.contains($0) }) else { return }
-                        let name = self.files[next].name
+                        guard self.awayWait === wait, !self.stopped, let reference = self.noticeReference else { return }
                         DiagnosticLog.note("share sheet: iOS ended background time; pausing the send")
                         // Release Share's batch lock before Porthole can open the notice.
                         self.fail("Sending paused. Open Porthole to continue.", retry: false)
-                        Self.postPaused(name, batchID: batchID)
+                        Self.postPaused(reference)
                     }
                     return
                 }
@@ -976,16 +981,9 @@ private final class ShareTransfer {
             fail("Couldn’t keep the prepared files.", retry: false); return
         }
         guard index < providers.count else {
-            if !handoffs.isEmpty {
-                // The whole selection goes to Porthole, together.
-                // Thumbnails for the first few only: each takes a moment.
-                let all = handoffs + files.filter(\.isMedia).enumerated().map { index, file in
-                    Handoff(name: file.name, bytes: file.bytes,
-                            thumbnail: index < 6 ? Self.quickThumbnail(file.url) : nil)
-                }
-                handoffs = all
-                let list = all
-                DispatchQueue.main.async { self.onHandoff?(list) }
+            if files.isEmpty {
+                let unavailable = handoffs
+                DispatchQueue.main.async { self.onHandoff?(unavailable, 0) }
                 return
             }
             let originals = files
@@ -993,7 +991,7 @@ private final class ShareTransfer {
                                                     files: files.map { item in
                 .init(id: item.id, name: item.name, bytes: item.bytes, digest: item.digest,
                       sent: false, generatedName: item.generatedName,
-                      source: item.source.isStaged ? nil : item.source)
+                      source: item.source.isStaged ? nil : item.source, sourceIdentity: item.sourceIdentity)
             })
             do {
                 let reviewed = try batch.saveSelection(manifest, version: peer.receiveVersion)
@@ -1002,21 +1000,27 @@ private final class ShareTransfer {
                     let url = file.isStaged ? batch.itemURL(named: file.name, index: index) : originals[index].url
                     return Item(url: url, name: file.name, bytes: file.bytes, digest: file.digest, id: file.id,
                                 generatedName: file.generatedName == true, source: file.source ?? .staged,
-                                isMedia: originals[index].isMedia)
+                                sourceIdentity: file.sourceIdentity)
                 }
                 self.manifest = reviewed
                 protocolVersion = reviewed.version
             }
             catch { fail("Couldn’t save the transfer for retry.", retry: false); return }
             let staged = files
-            DispatchQueue.main.async { self.onFiles(staged) }
+            let unavailable = handoffs
+            DispatchQueue.main.async {
+                if unavailable.isEmpty { self.onFiles(staged) }
+                else { self.onHandoff?(unavailable, staged.count) }
+            }
             return
         }
         let provider = providers[index]
         guard let type = Self.originalType(of: provider) else {
-            fail("Selected item \(index + 1) is not a shareable file. Choose files and try again.", retry: false); return
+            handoffs.append(Handoff(name: provider.suggestedName ?? "Item \(index + 1)", bytes: nil))
+            collect(providers, at: index + 1, in: directory, remaining: remaining)
+            return
         }
-        let itemDirectory = directory.appendingPathComponent(String(index), isDirectory: true)
+        let itemDirectory = directory.appendingPathComponent(String(files.count), isDirectory: true)
         do { try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true) }
         catch { fail(error.localizedDescription, retry: false); return }
         let token = preparation.beginItem()
@@ -1038,7 +1042,9 @@ private final class ShareTransfer {
                     self.handoffs.append(handoff)
                     self.collect(providers, at: index + 1, in: directory, remaining: remaining)
                 case .failure(let error):
-                    self.fail("Could not prepare item \(index + 1). \(error.localizedDescription)", retry: false)
+                    DiagnosticLog.note("share: unable to prepare one selected item (\(error.localizedDescription))")
+                    self.handoffs.append(Handoff(name: provider.suggestedName ?? "Item \(index + 1)", bytes: nil))
+                    self.collect(providers, at: index + 1, in: directory, remaining: remaining)
                 }
             }
         }
@@ -1087,24 +1093,34 @@ private final class ShareTransfer {
             if inPlace {
                 let scoped = url.startAccessingSecurityScopedResource()
                 if let bookmark = try? url.bookmarkData() {
-                    if scoped { queue.async { self.scopedURLs.append(url) } }
-                    // A PC that takes the checksum after the file needs only
-                    // the size now: sending starts at once.
-                    if peer.receiveVersion >= 4, let bytes = Self.localSize(of: url), bytes > 0 {
-                        return .item(Item(url: url, name: name, bytes: bytes, digest: "", generatedName: generated,
-                                          source: .file(bookmark: bookmark), isMedia: media))
+                    if scoped {
+                        queue.async {
+                            if self.stopped || self.preparation.isCancelled(token) { url.stopAccessingSecurityScopedResource() }
+                            else { self.scopedURLs.append(url) }
+                        }
                     }
                     let reader = try FileBodyReader(url: url)
                     defer { reader.close() }
+                    let identity = try reader.identity()
+                    // A PC that takes the checksum after the file needs only
+                    // the size now: sending starts at once.
+                    if peer.receiveVersion >= 4, let bytes = Self.localSize(of: url), bytes > 0, identity.bytes == bytes {
+                        return .item(Item(url: url, name: name, bytes: bytes, digest: "", generatedName: generated,
+                                          source: .file(bookmark: bookmark), sourceIdentity: identity))
+                    }
                     let measured = try TransferMeasure.measure(reader, cancelled: cancelled)
+                    guard try reader.identity().matches(expectedBytes: measured.bytes, reviewed: identity) else {
+                        throw TransferStaging.Failure.changed
+                    }
                     return .item(Item(url: url, name: name, bytes: measured.bytes, digest: measured.digest,
-                                      generatedName: generated, source: .file(bookmark: bookmark), isMedia: media))
+                                      generatedName: generated, source: .file(bookmark: bookmark), sourceIdentity: identity))
                 }
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
             // A PC that takes the checksum after the file: iOS's copy is taken
             // over as it is (no second copy, no reading through first).
-            if peer.receiveVersion >= 4, let bytes = try? TransferMeasure.takeOver(url, to: directory.appendingPathComponent(name)) {
+            if !inPlace, peer.receiveVersion >= 4,
+               let bytes = try? TransferMeasure.takeOver(url, to: directory.appendingPathComponent(name)) {
                 // Counted as Porthole's own copy, as a copy made here would be.
                 do { try batch.reserve(bytes) }
                 catch {
@@ -1112,8 +1128,10 @@ private final class ShareTransfer {
                     throw error
                 }
                 return .item(Item(url: directory.appendingPathComponent(name), name: name, bytes: bytes, digest: "",
-                                  generatedName: generated, isMedia: media))
+                                  generatedName: generated))
             }
+            let scopedCopy = inPlace && url.startAccessingSecurityScopedResource()
+            defer { if scopedCopy { url.stopAccessingSecurityScopedResource() } }
             let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
             if let free = TransferMeasure.freeSpace(at: directory), free - size < TransferMeasure.keepFree {
                 if media { return .handoff(Handoff(name: name, bytes: size, thumbnail: Self.quickThumbnail(url))) }
@@ -1123,7 +1141,7 @@ private final class ShareTransfer {
             let snapshot = try TransferStaging.snapshot(url, to: target, remaining: remaining, reserve: batch.reserve,
                                                         cancelled: cancelled)
             return .item(Item(url: target, name: name, bytes: snapshot.bytes, digest: snapshot.digest,
-                              generatedName: generated, isMedia: media))
+                              generatedName: generated))
         }
     }
 
@@ -1135,37 +1153,33 @@ private final class ShareTransfer {
         return Int64(size)
     }
 
-    /// Passes the photos and videos to Porthole and tells the person.
+    /// Keep the exact prepared batch and name any items that need re-selection.
     func handOff(then done: @escaping @MainActor () -> Void) {
         queue.async {
             let items = self.handoffs
-            guard let container = PortholeAppGroup.containerURL, !items.isEmpty else {
+            guard let container = PortholeAppGroup.containerURL, !items.isEmpty,
+                  TrustedPeerStore.uploadDestination(matching: self.peer) != nil else {
                 self.fail("Couldn’t prepare these items. Open Porthole to send them.", retry: false)
                 return
             }
             let record = ShareHandoff(id: UUID(), date: Date(),
+                                      destination: self.peer.remembered, batchID: self.manifest?.id,
                                       items: items.map { ShareHandoff.Item(name: $0.name, bytes: $0.bytes) })
             do { try ShareHandoff.save(record, in: container) }
             catch {
                 self.fail("Couldn’t prepare these items. Open Porthole to send them.", retry: false)
                 return
             }
-            let content = UNMutableNotificationContent()
-            content.title = "Ready to send"
-            content.body = items.count == 1 ? "\(items[0].name). Tap to send." : "\(items.count) items from the Share Sheet. Tap to send."
-            content.sound = .default
-            content.userInfo = ["porthole.send": "handoff"]
-            content.threadIdentifier = "porthole.send"
-            if let picture = items.first(where: { $0.thumbnail != nil })?.thumbnail,
-               let data = picture.jpegData(compressionQuality: 0.8) {
-                let file = FileManager.default.temporaryDirectory.appendingPathComponent("porthole-handoff-\(UUID().uuidString).jpg")
-                if (try? data.write(to: file)) != nil,
-                   let attachment = try? UNNotificationAttachment(identifier: "thumbnail", url: file) {
-                    content.attachments = [attachment]
-                }
+            if FileNotificationPreference.allowsShareNotification(in: container) {
+                let content = UNMutableNotificationContent()
+                content.title = "Review shared selection"
+                content.body = "Open Porthole to review what was prepared."
+                content.sound = .default
+                content.userInfo = ["porthole.send": "handoff", "porthole.send.handoffID": record.id.uuidString]
+                content.threadIdentifier = "porthole.send"
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.send.handoff",
+                                                                            content: content, trigger: nil))
             }
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.send.handoff",
-                                                                        content: content, trigger: nil))
             self.stop()
             DispatchQueue.main.async { done() }
         }
@@ -1285,8 +1299,15 @@ private final class ShareTransfer {
             return
         }
         let item = files[batch[cursor]]
-        do { activeHandle = try FileHandle(forReadingFrom: item.url) }
-        catch { fail("Unable to read \(item.name)."); return }
+        do {
+            let handle = try FileHandle(forReadingFrom: item.url)
+            let identity = try TransferFileIdentity(handle)
+            guard identity.matches(expectedBytes: item.bytes, reviewed: item.sourceIdentity) else {
+                throw TransferStaging.Failure.changed
+            }
+            activeHandle = handle
+            openedFileIdentity = identity
+        } catch { fail("\(item.name): \(error.localizedDescription)"); return }
         bodyHash = protocolVersion == 4 ? SHA256() : nil
         let header: String
         switch protocolVersion {
@@ -1342,6 +1363,15 @@ private final class ShareTransfer {
         let item = files[batch[cursor]]
         if left == 0, let hash = bodyHash {
             // Version 4: the checksum follows the last byte.
+            do {
+                guard let handle = activeHandle, try handle.read(upToCount: 1)?.isEmpty ?? true,
+                      try TransferFileIdentity(handle).matches(expectedBytes: item.bytes, reviewed: openedFileIdentity) else {
+                    throw TransferStaging.Failure.changed
+                }
+            } catch {
+                fail("\(item.name): \(error.localizedDescription)")
+                return
+            }
             bodyHash = nil
             try? activeHandle?.close(); activeHandle = nil
             awaitingReceipt = true
@@ -1435,7 +1465,7 @@ private final class ShareTransfer {
 
     private func write(_ data: Data, on link: NWConnection, then completion: @escaping () -> Void) {
         guard connection === link else { return }
-        if journalBatch?.isRevoked == true {
+        if TrustedPeerStore.isRevoked(peer) || journalBatch?.isRevoked == true {
             fail("This transfer was removed when its PC was forgotten.", retry: false)
             return
         }
@@ -1490,6 +1520,7 @@ private final class ShareTransfer {
         link?.cancel()
         try? activeHandle?.close(); activeHandle = nil
         bodyHash = nil
+        openedFileIdentity = nil
         buffer = Data()
     }
 

@@ -91,8 +91,7 @@ struct IncomingTransferStore {
         } else {
             // Any size, as long as this iPhone has room for it and the other
             // unfinished files (plus a little to spare).
-            let free = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
+            let free = TransferMeasure.freeSpace(at: root)
             guard count < 64,
                   free.map({ reserved + Int64(transfer.bytes) + 256 * 1024 * 1024 <= $0 }) ?? true else {
                 throw CocoaError(.fileWriteOutOfSpace)

@@ -159,6 +159,16 @@ func testLegacyAndClipboardHistory() throws {
     require(try store.load().count == 101, "clipboard history exceeded its limit")
     require(try store.load().last?.title == "Older file", "clipboard eviction removed file history")
     require(store.clipboardImageURL(expired) == nil, "evicted clipboard payload not cleaned up")
+    let fileHistory = (0...ActivityHistoryStore.fileLimit).map { index in
+        ActivityRecord(title: "File \(index)", detail: "Received", isFile: true, incoming: true,
+                       receivedFile: index == ActivityHistoryStore.fileLimit
+                           ? ReceivedFileReference(name: actualFile.lastPathComponent) : nil)
+    }
+    try store.save(fileHistory)
+    let bounded = try store.load()
+    require(bounded.count == ActivityHistoryStore.fileLimit && bounded.last?.id != fileHistory.last?.id,
+            "Only the newest file history rows remain in the archive")
+    require(FileManager.default.fileExists(atPath: actualFile.path), "History retention must leave the original file")
     let oldImage = try store.saveClipboardImage(Data([2]), record: imageTemplate, before: [])[0].clipboardImage!
     let eightDaysAgo = Date(timeIntervalSinceNow: -8 * 24 * 60 * 60)
     try store.save([

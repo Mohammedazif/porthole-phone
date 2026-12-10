@@ -66,12 +66,22 @@ jobs:
           test -f "$app/PlugIns/PortholeShare.appex/PrivacyInfo.xcprivacy"
           test -f "$app/PlugIns/PortholeBroadcast.appex/PrivacyInfo.xcprivacy"
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          commit=$(git rev-parse HEAD)
           [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
+          [[ "$build" =~ ^[0-9]+(\.[0-9]+){0,2}$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
           mkdir -p Payload "$RUNNER_TEMP/porthole-package"
           cp -R "$app" Payload/
-          zip -qry "$RUNNER_TEMP/porthole-package/porthole-${version}.ipa" Payload
+          archive="porthole-${version}.ipa"
+          zip -qry "$RUNNER_TEMP/porthole-package/$archive" Payload
+          (
+            cd "$RUNNER_TEMP/porthole-package"
+            shasum -a 256 "$archive" > "$archive.sha256"
+            printf 'version=%s\nbuild=%s\ncommit=%s\nrun=%s\n' \
+              "$version" "$build" "$commit" "$GITHUB_RUN_ID" > "$archive.build.txt"
+          )
           cp CHANGELOG.md "$RUNNER_TEMP/porthole-package/CHANGELOG.md"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: artifact
@@ -161,27 +171,38 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
           ipa="release-files/porthole-${VERSION}.ipa"
           test -s "$ipa"
+          (cd release-files && shasum -a 256 -c "porthole-${VERSION}.ipa.sha256")
+          grep -Fxq "version=$VERSION" "$ipa.build.txt"
+          grep -Fxq "commit=$BUILD_COMMIT" "$ipa.build.txt"
+          assets=("$ipa" "$ipa.sha256" "$ipa.build.txt")
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             tag="$GITHUB_REF_NAME"
-            [[ "$tag" == v* ]]
+            if [[ "$tag" != "v$VERSION" ]]; then
+              echo "The release tag must match the packaged iPhone version v$VERSION." >&2
+              exit 1
+            fi
             tag_commit=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)
             if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
               echo "The release tag no longer identifies the commit that was built." >&2
               exit 1
             fi
+            awk -v version="$VERSION" '$1 == "##" && $2 == version { found = 1; next }
+              $1 == "##" && found { exit } found' release-files/CHANGELOG.md > release-notes.md
+            if ! grep -q '[^[:space:]]' release-notes.md; then
+              echo "No changelog entry for iPhone version $VERSION." >&2
+              exit 1
+            fi
             if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" "$ipa"
+              gh release upload "$tag" "${assets[@]}"
             else
-              awk -v version="${tag#v}" '$1 == "##" && $2 == version { found = 1; next }
-                $1 == "##" && found { exit } found' release-files/CHANGELOG.md > release-notes.md
-              gh release create "$tag" "$ipa" --verify-tag \
+              gh release create "$tag" "${assets[@]}" --verify-tag \
                 --title "Porthole for iPhone ${tag#v}" --notes-file release-notes.md
             fi
           else
             tag="ios-preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             gh api --method POST "repos/$GH_REPO/git/refs" \
               -f "ref=refs/tags/$tag" -f "sha=$BUILD_COMMIT" --silent
-            gh release create "$tag" "$ipa" --verify-tag --prerelease --latest=false \
+            gh release create "$tag" "${assets[@]}" --verify-tag --prerelease --latest=false \
               --title "Porthole phone $VERSION preview (${BUILD_COMMIT:0:12})" \
               --notes "Unsigned build from commit $BUILD_COMMIT. Sign the app and extensions with the companion and widget App Groups described in the README before testing."
           fi

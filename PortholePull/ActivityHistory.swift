@@ -52,12 +52,17 @@ final class ActivityHistoryStore {
     }
 
     static let limit = 100
+    static let fileLimit = 2_000
     private static let clipboardBudget = 16 * 1024 * 1024
     static func retained(_ records: [ActivityRecord]) -> [ActivityRecord] {
         let cutoff = Date().addingTimeInterval(-7 * 86_400)
         var clipboardCount = 0
+        var fileCount = 0
         return records.filter { item in
-            if item.isFile { return true }
+            if item.isFile {
+                fileCount += 1
+                return fileCount <= fileLimit
+            }
             if item.date < cutoff { return false }
             clipboardCount += 1
             return clipboardCount <= limit

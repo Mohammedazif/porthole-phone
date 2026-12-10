@@ -55,11 +55,14 @@ struct ContentView: View {
     @AppStorage(PhoneAppearance.preferenceKey) private var appearance: PhoneAppearance = .system
     @State private var activeSheet: PhoneSheet?
     @State private var lastSheet: PhoneSheet?
-    @State private var offeredChoiceIDs: [String]?
+    @State private var displayedPhotoOfferID: UUID?
     @State private var confirmedPhotoChoice = false
     @State private var pendingFiles: [(reference: ReceivedFileReference, action: ReceivedFileAction)] = []
     @State private var openingFile: ReceivedFileReference?
     @State private var pendingSend: SendSelection?
+    @State private var pendingSendReview: (reference: OutboundTransferReference, authorized: Bool, handoff: UUID?)?
+    @State private var loadingSendReview = false
+    @State private var pendingShareHandoffID: UUID?
     @State private var confirmingReceiveCancel = false
     @State private var pendingSendSource: (SendChoiceSheet.SendSource, TrustedPeer)?
     @State private var sendBackgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -170,11 +173,7 @@ struct ContentView: View {
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
-            if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
-                index.requestAccessAndIndex()
-            } else {
-                index.refreshIfNeeded()
-            }
+            index.refreshIfNeeded()
         }
         .onAppear {
             client.bind(index: index)
@@ -232,9 +231,6 @@ struct ContentView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .background {
-            BluetoothAutoVerification(client: client, available: activeSheet == nil && lastSheet == nil && actionError == nil)
-        }
         .sheet(item: $activeSheet, onDismiss: sheetDidDismiss) { sheet in
             sheetContent(sheet)
         }
@@ -260,9 +256,9 @@ struct ContentView: View {
         .onChange(of: selectedTab) { _, tab in
             if tab != 0 { pendingWidgetShortcut = nil }
         }
-        .onChange(of: client.choiceIDs) { _, choices in
-            if choices.isEmpty { offeredChoiceIDs = nil }
-            if case .photoChoice(_, let ids) = activeSheet, choices != ids { activeSheet = nil }
+        .onChange(of: client.photoOffer) { _, offer in
+            if offer == nil { displayedPhotoOfferID = nil }
+            if case .photoChoice(let shown) = activeSheet, offer?.id != shown.id { activeSheet = nil }
             presentNextSheet()
         }
         .onChange(of: actionError) { _, error in
@@ -316,7 +312,7 @@ struct ContentView: View {
             TextField("Name", text: $renameDraft)
             Button("Save") {
                 if let pc = renamingPC, !client.renamePC(pc.id, to: renameDraft) {
-                    actionError = "Use a name of up to \(SavedPCRegistry.nameLimit) characters."
+                    actionError = client.status
                 }
                 renamingPC = nil
             }
@@ -328,7 +324,7 @@ struct ContentView: View {
                             isPresented: Binding(get: { forgettingPC != nil }, set: { if !$0 { forgettingPC = nil } }),
                             titleVisibility: .visible) {
             Button("Forget PC", role: .destructive) {
-                if let pc = forgettingPC { client.forgetPC(pc.id) }
+                if let pc = forgettingPC, !client.forgetPC(pc.id) { actionError = client.status }
                 forgettingPC = nil
             }
             Button("Cancel", role: .cancel) { forgettingPC = nil }
@@ -376,7 +372,7 @@ struct ContentView: View {
             if pairingScreenIsCaptured { pairingBlockedSheet } else { manualEntry }
         case .feature(let feature):
             NavigationStack {
-                ConnectionSettings(feature: feature, client: client, index: index, input: input, verifiesBluetooth: feature == .input)
+                ConnectionSettings(feature: feature, client: client, index: index, input: input)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } }
                     }
@@ -401,8 +397,8 @@ struct ContentView: View {
             SendFilesSheet(sender: fileSender, client: client, peer: peer)
         case .qrScanner:
             if pairingScreenIsCaptured { pairingBlockedSheet } else { scanSheet }
-        case .photoChoice(let peer, let ids):
-            choiceSheet(peer: peer, ids: ids)
+        case .photoChoice(let offer):
+            choiceSheet(offer)
         case .received(let item):
             FilePreviewSheet(name: item.name, url: item.url, incoming: true,
                              activityID: item.referenceID, keep: item)
@@ -453,9 +449,9 @@ struct ContentView: View {
             fileSender.reset()
             fileSender.refreshPending(for: client.fileSendPeer)
         }
-        if case .photoChoice(let peer, let ids) = previous {
-            if !confirmedPhotoChoice, client.fileSendPeer?.id == peer.id, client.choiceIDs == ids {
-                client.pickChoice(nil)
+        if case .photoChoice(let offer) = previous {
+            if !confirmedPhotoChoice, client.fileSendPeer?.id == offer.peer.id, client.photoOffer?.id == offer.id {
+                client.pickChoice(nil, offerID: offer.id)
             }
             confirmedPhotoChoice = false
         }
@@ -464,10 +460,35 @@ struct ContentView: View {
 
     private func presentNextSheet() {
         guard scenePhase == .active, activeSheet == nil, lastSheet == nil,
-              openingFile == nil, actionError == nil, !confirmingClearHistory, removingActivity == nil else { return }
+              openingFile == nil, actionError == nil, !confirmingClearHistory, removingActivity == nil,
+              !loadingSendReview else { return }
         if manualAfterScan {
             manualAfterScan = false
             prepareManualEntry(host: client.address)
+            return
+        }
+        if let review = pendingSendReview, let peer = client.fileSendPeer {
+            pendingSendReview = nil
+            guard review.reference.belongs(to: peer) else {
+                actionError = "This transfer belongs to another saved PC. Connect to that PC and open the transfer in Settings."
+                return
+            }
+            loadingSendReview = true
+            fileSender.restorePending(for: peer, reference: review.reference, requireAuthorization: review.authorized) { restored in
+                loadingSendReview = false
+                guard restored, client.matchesReviewedPairing(peer) else {
+                    actionError = "This transfer is no longer available for the connected PC."
+                    return
+                }
+                guard activeSheet == nil, lastSheet == nil, actionError == nil else {
+                    pendingSendReview = review
+                    return
+                }
+                showSheet(.sendReview(peer))
+                if let id = review.handoff, let container = PortholeAppGroup.containerURL {
+                    ShareHandoff.clear(id: id, in: container)
+                }
+            }
             return
         }
         if let choice = pendingSendSource {
@@ -485,10 +506,9 @@ struct ContentView: View {
             showSheet(.sendReview(selection.peer))
             return
         }
-        if let peer = client.fileSendPeer, !client.choiceIDs.isEmpty, offeredChoiceIDs != client.choiceIDs {
-            let ids = client.choiceIDs
-            offeredChoiceIDs = ids
-            showSheet(.photoChoice(peer, ids))
+        if let offer = client.photoOffer, client.fileSendPeer?.id == offer.peer.id, displayedPhotoOfferID != offer.id {
+            displayedPhotoOfferID = offer.id
+            showSheet(.photoChoice(offer))
             return
         }
         if !pendingFiles.isEmpty {
@@ -672,44 +692,52 @@ struct ContentView: View {
         showSheet(.sendChoice(peer))
     }
 
-    /// Items the Share Sheet passed on (too large for a copy there): found
-    /// in the Photo Library and opened, ready to send.
-    private func takeShareHandoff() {
-        guard let container = PortholeAppGroup.containerURL, let handoff = ShareHandoff.load(in: container),
+    /// Reopen only the exact selection and recipient that Share saved.
+    private func takeShareHandoff(expectedID: UUID? = nil) {
+        if let expectedID { pendingShareHandoffID = expectedID }
+        guard pendingSendReview == nil, actionError == nil, let container = PortholeAppGroup.containerURL,
               let peer = client.fileSendPeer else { return }
-        ShareHandoff.clear(in: container)
-        let lookup = {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let ids = handoff.items.compactMap { PhotoLibraryLookup.identifier(named: $0.name, bytes: $0.bytes) }
-                DispatchQueue.main.async {
-                    guard !ids.isEmpty else {
-                        actionError = "Couldn’t find \(handoff.items.count == 1 ? handoff.items[0].name : "these items") in your Photo Library. Choose with Send › Photo Library."
-                        return
-                    }
-                    pendingSend = SendSelection(picks: ids.map { SendPick.photo(identifier: $0, provider: nil) }, peer: peer)
-                    presentNextSheet()
-                }
+        let waitingID = pendingShareHandoffID
+        guard let handoff = ShareHandoff.load(in: container, id: waitingID, for: waitingID == nil ? peer : nil) else {
+            if waitingID != nil {
+                pendingShareHandoffID = nil
+                actionError = "This Share selection is no longer available. Choose the items again to send them."
             }
+            return
         }
-        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in lookup() }
+        guard handoff.destination.samePairing(as: peer) else {
+            actionError = "Connect to \(handoff.destination.name) to review this Share selection."
+            return
+        }
+        pendingShareHandoffID = nil
+        let unavailable = handoff.items.map(\.name).joined(separator: "\n")
+        if let batchID = handoff.batchID {
+            pendingSendReview = (OutboundTransferReference(batchID: batchID, destination: handoff.destination),
+                                 false, handoff.id)
+            actionError = "The prepared items are ready to review. Use Send to choose these unavailable items again:\n\n\(unavailable)"
         } else {
-            lookup()
+            ShareHandoff.clear(id: handoff.id, in: container)
+            actionError = "Use Send to choose these unavailable items again for \(handoff.destination.name):\n\n\(unavailable)"
         }
     }
 
     /// A tapped notification about sending.
     private func handleSendNotice() {
-        guard let notice = NoticeDelegate.takeSendAction(canResume: client.fileSendPeer != nil) else { return }
+        guard let notice = NoticeDelegate.takeSendAction() else { return }
         switch notice.action {
         case .handoff:
-            takeShareHandoff()
+            guard let handoffID = notice.handoffID else {
+                actionError = "This Share notification has expired. Open Porthole to review any saved transfer."
+                return
+            }
+            takeShareHandoff(expectedID: handoffID)
         case .resume:
-            guard let peer = client.fileSendPeer else { return }
-            // Continue where it stopped; the sheet shows the progress.
-            fileSender.restorePending(for: peer, id: notice.batchID)
-            fileSender.send(to: peer) { client.importSentReceipts() }
-            showSheet(.sendReview(peer))
+            guard let transfer = notice.transfer else {
+                actionError = "This transfer notification has expired. Open a specific pending transfer in Settings."
+                return
+            }
+            pendingSendReview = (transfer, true, nil)
+            presentNextSheet()
         case .open:
             break
         }
@@ -1738,7 +1766,9 @@ struct ContentView: View {
                         .labelStyle(PortholeIconLabelStyle())
                 }
                 if client.savedPCs.isEmpty, client.savedPC != nil {
-                    Button("Forget \(deviceTitle)", role: .destructive) { client.forgetPC() }
+                    Button("Forget \(deviceTitle)", role: .destructive) {
+                        if !client.forgetPC() { actionError = client.status }
+                    }
                 }
             } footer: {
                 Text("Version \(version)")
@@ -2000,8 +2030,10 @@ struct ContentView: View {
         }
     }
 
-    private func choiceSheet(peer: TrustedPeer, ids: [String]) -> some View {
-        NavigationStack {
+    private func choiceSheet(_ offer: OriginalPhotoOffer) -> some View {
+        let peer = offer.peer
+        let ids = offer.assetIDs
+        return NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     Text(ids.count == 1 ? "Review matching item" : "Select a matching item")
@@ -2014,9 +2046,9 @@ struct ContentView: View {
                     layout {
                         ForEach(Array(ids.enumerated()), id: \.element) { offset, id in
                             Button {
-                                guard client.fileSendPeer?.id == peer.id, client.choiceIDs == ids else { return }
+                                guard client.fileSendPeer?.id == peer.id, client.photoOffer?.id == offer.id else { return }
                                 confirmedPhotoChoice = true
-                                client.pickChoice(id)
+                                client.pickChoice(id, offerID: offer.id)
                             } label: {
                                 VStack(spacing: 8) {
                                     ChoiceThumb(id: id, number: ids.count == 1 ? nil : offset + 1)
@@ -2027,7 +2059,7 @@ struct ContentView: View {
                             .accessibilityHint("Send the unedited original to \(peer.name)")
                         }
                     }
-                    .disabled(confirmedPhotoChoice || client.fileSendPeer?.id != peer.id || client.choiceIDs != ids)
+                    .disabled(confirmedPhotoChoice || client.fileSendPeer?.id != peer.id || client.photoOffer?.id != offer.id)
                 }
                 .padding(20)
             }
@@ -2148,7 +2180,7 @@ private struct SendSelection {
 private enum PhoneSheet: Identifiable {
     case manualPairing, feature(ConnectionFeature), sendChoice(TrustedPeer), sendPicker(TrustedPeer)
     case sendPhotoPicker(TrustedPeer), sendReview(TrustedPeer)
-    case qrScanner, photoChoice(TrustedPeer, [String]), received(ReceivedFile)
+    case qrScanner, photoChoice(OriginalPhotoOffer), received(ReceivedFile)
     case shareReceived(ReceivedFile), exportReceived(ReceivedFile)
     case sent(ActivityRecord, SentOriginal?, String?), saveFolder
     case clipboard(ActivityRecord)
@@ -2162,7 +2194,7 @@ private enum PhoneSheet: Identifiable {
         case .sendPhotoPicker: "send-photo-picker"
         case .sendReview: "send-review"
         case .qrScanner: "qr-scanner"
-        case .photoChoice: "photo-choice"
+        case .photoChoice(let offer): "photo-choice-\(offer.id)"
         case .received(let file): "received-\(file.id)"
         case .shareReceived(let file): "share-received-\(file.id)"
         case .exportReceived(let file): "export-received-\(file.id)"

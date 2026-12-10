@@ -1,56 +1,57 @@
 import SwiftUI
 import UIKit
 
-struct BluetoothAutoVerification: View {
+struct BluetoothVerificationControl: View {
     @ObservedObject var client: PullClient
     @Environment(\.scenePhase) private var scenePhase
-    let available: Bool
     @State private var captureRequested = false
 
     private var eligiblePeer: UUID? {
-        guard available, scenePhase == .active, client.inputControlsEnabled,
+        guard scenePhase == .active, client.inputControlsEnabled,
               client.inputSettingsApplied, client.inputVerificationSupported,
               client.inputVerificationStatus != .verified else { return nil }
         return client.fileSendPeer?.id
     }
 
     var body: some View {
-        Color.clear.background {
+        VStack(alignment: .leading, spacing: 8) {
+            if captureRequested || client.inputVerificationStatus.inProgress {
+                Button("Cancel verification", action: stop)
+                Text("Waiting for the Bluetooth verification from your PC.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Verify Bluetooth") { captureRequested = true }
+                    .disabled(eligiblePeer == nil || !client.canVerifyInput)
+                if case .failed(let message) = client.inputVerificationStatus {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .background {
             if captureRequested {
                 VerificationKeyCapture(onFocus: { focused in
                     guard captureRequested else { return }
                     if focused, eligiblePeer != nil, client.canVerifyInput {
                         client.beginInputVerification()
                     } else if !focused {
-                        captureRequested = false
-                        client.cancelInputVerification()
+                        stop()
                     }
                 }, onKey: client.captureInputVerificationKey)
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .task(id: eligiblePeer) {
-            guard let peer = eligiblePeer else { return }
-            // Let navigation and system Bluetooth dialogs return first responder before checking.
-            try? await Task.sleep(for: .milliseconds(500))
-            while !Task.isCancelled, eligiblePeer == peer {
-                if client.canVerifyInput { captureRequested = true }
-                try? await Task.sleep(for: .seconds(10))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
         .onChange(of: client.inputVerificationStatus) { _, status in
             if !status.inProgress { captureRequested = false }
         }
-        .onChange(of: eligiblePeer) { _, peer in
-            if peer == nil, captureRequested {
-                captureRequested = false
-                client.cancelInputVerification()
-            }
-        }
-        .onDisappear {
-            if captureRequested { client.cancelInputVerification() }
-        }
+        .onChange(of: eligiblePeer) { _, _ in if captureRequested { stop() } }
+        .onDisappear { if captureRequested { stop() } }
+    }
+
+    private func stop() {
+        captureRequested = false
+        client.cancelInputVerification()
     }
 }
 

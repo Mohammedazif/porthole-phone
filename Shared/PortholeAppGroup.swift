@@ -6,20 +6,12 @@ enum PortholeAppGroup {
 
     static var containerURL: URL? {
         #if os(iOS)
-        let signed = profileGroups
-        let matching = signed.filter { $0.hasPrefix(declaredGroup + ".") }
-        // Provisioning may rename the group without adding installer metadata.
-        let compatible = installerGroups + [declaredGroup] + matching
-            + (usesInstallerGroup && signed.count == 1 ? signed : [])
+        let compatible = usesInstallerGroup ? installerGroups + [derivedInstallerGroup, declaredGroup].compactMap { $0 }
+            : [declaredGroup]
         for group in compatible where group.hasPrefix("group.") {
             if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
                 return url
             }
-        }
-        if usesInstallerGroup,
-           let bundleID = Bundle.main.bundleIdentifier,
-           let group = installerGroup(for: bundleID, configuredGroup: declaredGroup) {
-            return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         }
         return nil
         #else
@@ -28,8 +20,18 @@ enum PortholeAppGroup {
     }
 
     static var usesInstallerGroup: Bool {
-        !installerGroups.isEmpty || profileGroups.contains(where: { $0.hasPrefix(declaredGroup + ".") })
-            || Bundle.main.object(forInfoDictionaryKey: "PortholeUseInstallerAppGroup") as? Bool == true
+        isInstallerConfiguration(explicit: Bundle.main.object(forInfoDictionaryKey: "PortholeUseInstallerAppGroup") as? Bool == true,
+                                 installerGroups: installerGroups, signedGroups: profileGroups,
+                                 inferredGroup: derivedInstallerGroup)
+    }
+
+    static func isInstallerConfiguration(explicit: Bool, installerGroups: [String], signedGroups: [String],
+                                         inferredGroup: String?) -> Bool {
+        explicit || !installerGroups.isEmpty || inferredGroup.map(signedGroups.contains) == true
+    }
+
+    private static var derivedInstallerGroup: String? {
+        Bundle.main.bundleIdentifier.flatMap { installerGroup(for: $0, configuredGroup: declaredGroup) }
     }
 
     private static var installerGroups: [String] {

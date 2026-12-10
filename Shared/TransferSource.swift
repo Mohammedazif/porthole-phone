@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
@@ -29,6 +34,40 @@ protocol TransferBodyReader: AnyObject {
     func close()
 }
 
+/// Captured from an open file at review and rechecked before publication.
+struct TransferFileIdentity: Codable, Equatable {
+    let bytes: Int64
+    let device: UInt64
+    let inode: UInt64
+    let modifiedSeconds: Int64
+    let modifiedNanoseconds: Int64
+    let changedSeconds: Int64
+    let changedNanoseconds: Int64
+
+    init(_ handle: FileHandle) throws {
+        var metadata = stat()
+        guard fstat(handle.fileDescriptor, &metadata) == 0 else { throw CocoaError(.fileReadUnknown) }
+        bytes = Int64(metadata.st_size)
+        device = UInt64(truncatingIfNeeded: metadata.st_dev)
+        inode = UInt64(truncatingIfNeeded: metadata.st_ino)
+        #if canImport(Darwin)
+        let modified = metadata.st_mtimespec
+        let changed = metadata.st_ctimespec
+        #else
+        let modified = metadata.st_mtim
+        let changed = metadata.st_ctim
+        #endif
+        modifiedSeconds = Int64(modified.tv_sec)
+        modifiedNanoseconds = Int64(modified.tv_nsec)
+        changedSeconds = Int64(changed.tv_sec)
+        changedNanoseconds = Int64(changed.tv_nsec)
+    }
+
+    func matches(expectedBytes: Int64, reviewed: TransferFileIdentity?) -> Bool {
+        bytes == expectedBytes && (reviewed.map { $0 == self } ?? true)
+    }
+}
+
 final class FileBodyReader: TransferBodyReader {
     enum Failure: LocalizedError {
         case unavailable
@@ -36,11 +75,14 @@ final class FileBodyReader: TransferBodyReader {
     }
 
     private let handle: FileHandle
+    #if canImport(Darwin)
     private let scopedURL: URL?
+    #endif
     private let lock = NSLock()
     private var closed = false
 
     init(url: URL, scoped: Bool = false) throws {
+        #if canImport(Darwin)
         let accessing = scoped && url.startAccessingSecurityScopedResource()
         do { handle = try FileHandle(forReadingFrom: url) }
         catch {
@@ -48,8 +90,12 @@ final class FileBodyReader: TransferBodyReader {
             throw error
         }
         scopedURL = accessing ? url : nil
+        #else
+        handle = try FileHandle(forReadingFrom: url)
+        #endif
     }
 
+    #if canImport(Darwin)
     /// The original a bookmark points to.
     convenience init(bookmark: Data) throws {
         var stale = false
@@ -58,15 +104,22 @@ final class FileBodyReader: TransferBodyReader {
         do { try self.init(url: url, scoped: true) }
         catch { throw Failure.unavailable }
     }
+    #endif
 
     deinit { close() }
 
     func seek(to offset: Int64) throws { try handle.seek(toOffset: UInt64(offset)) }
 
+    func identity() throws -> TransferFileIdentity { try TransferFileIdentity(handle) }
+
     func read(upTo count: Int) throws -> Data {
+        #if canImport(ObjectiveC)
         // Each chunk is let go at once: iOS would otherwise keep every one
         // until the whole file was read.
         try autoreleasepool { try handle.read(upToCount: count) ?? Data() }
+        #else
+        try handle.read(upToCount: count) ?? Data()
+        #endif
     }
 
     func close() {
@@ -76,7 +129,9 @@ final class FileBodyReader: TransferBodyReader {
         lock.unlock()
         guard first else { return }
         try? handle.close()
+        #if canImport(Darwin)
         scopedURL?.stopAccessingSecurityScopedResource()
+        #endif
     }
 }
 
@@ -102,8 +157,10 @@ enum TransferMeasure {
 
     /// Space free for this person's files on the volume holding `url`.
     static func freeSpace(at url: URL) -> Int64? {
+        #if canImport(Darwin)
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let free = values.volumeAvailableCapacityForImportantUsage { return free }
+        #endif
         if let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
            let free = attributes[.systemFreeSize] as? NSNumber { return free.int64Value }
         return nil
@@ -125,8 +182,8 @@ enum TransferMeasure {
     static let keepFree: Int64 = 1 << 30
 }
 
-/// Photo Library items the Share Sheet passes on to Porthole, because a copy
-/// would not fit on this iPhone. Porthole finds them in the library by name.
+/// A Share review carried into the app. Prepared bytes stay under the same
+/// batch ID. Unavailable items are labels for re-selection, never asset locators.
 struct ShareHandoff: Codable, Equatable {
     struct Item: Codable, Equatable {
         let name: String
@@ -136,28 +193,46 @@ struct ShareHandoff: Codable, Equatable {
 
     let id: UUID
     let date: Date
+    let destination: TrustedPeer
+    let batchID: UUID?
     let items: [Item]
 
-    private static func url(in container: URL) -> URL {
-        container.appendingPathComponent("share-handoff.json")
+    private static func directory(in container: URL) -> URL {
+        container.appendingPathComponent("Pending share handoffs", isDirectory: true)
     }
 
     static func save(_ handoff: ShareHandoff, in container: URL) throws {
-        try JSONEncoder().encode(handoff).write(to: url(in: container), options: .atomic)
-    }
-
-    /// The waiting handoff, if one is less than a day old.
-    static func load(in container: URL) -> ShareHandoff? {
-        guard let data = try? Data(contentsOf: url(in: container)),
-              let handoff = try? JSONDecoder().decode(ShareHandoff.self, from: data) else { return nil }
-        guard handoff.date > Date().addingTimeInterval(-86_400), !handoff.items.isEmpty else {
-            clear(in: container)
-            return nil
+        guard handoff.destination.channelTicket == nil, !handoff.items.isEmpty else {
+            throw CocoaError(.fileWriteInvalidFileName)
         }
-        return handoff
+        let directory = directory(in: container)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(handoff).write(to: directory.appendingPathComponent(handoff.id.uuidString), options: .atomic)
     }
 
-    static func clear(in container: URL) {
-        try? FileManager.default.removeItem(at: url(in: container))
+    static func load(in container: URL, id: UUID? = nil, for peer: TrustedPeer? = nil) -> ShareHandoff? {
+        let directory = directory(in: container)
+        let urls: [URL]
+        if let id { urls = [directory.appendingPathComponent(id.uuidString)] }
+        else {
+            urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        }
+        let cutoff = Date().addingTimeInterval(-TransferStaging.resumeLifetime)
+        return urls.compactMap { url -> ShareHandoff? in
+            guard let recordID = UUID(uuidString: url.lastPathComponent),
+                  let data = try? Data(contentsOf: url),
+                  let handoff = try? JSONDecoder().decode(ShareHandoff.self, from: data),
+                  handoff.id == recordID, !handoff.items.isEmpty, handoff.destination.channelTicket == nil else { return nil }
+            guard handoff.date >= cutoff else {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            guard peer.map(handoff.destination.samePairing) ?? true else { return nil }
+            return handoff
+        }.max { $0.date < $1.date }
+    }
+
+    static func clear(id: UUID, in container: URL) {
+        try? FileManager.default.removeItem(at: directory(in: container).appendingPathComponent(id.uuidString))
     }
 }

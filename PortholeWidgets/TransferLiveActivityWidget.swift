@@ -21,26 +21,20 @@ struct TransferLiveActivityWidget: Widget {
                     .environment(\.colorScheme, .dark)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(context.state.name)
+                    Text(context.attributes.incoming ? "Receiving files" : "Sending files")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    HStack(spacing: 4) {
-                        Text(context.attributes.title)
+                    if !context.state.amount.isEmpty {
+                        Text(context.state.amount)
                             .lineLimit(1)
-                            .truncationMode(.tail)
-                        if !context.state.amount.isEmpty {
-                            Text("· \(context.state.amount)")
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
                 }
                 Spacer(minLength: 6)
-                StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming, size: 34)
+                StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming,
+                         presentationID: context.attributes.presentationID, size: 34)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -55,21 +49,18 @@ struct TransferLiveActivityWidget: Widget {
                         .accessibilityHidden(true)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming, size: 34)
+                    StopRing(fraction: context.state.fraction, incoming: context.attributes.incoming,
+                             presentationID: context.attributes.presentationID, size: 34)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.state.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                    Text(context.attributes.incoming ? "Receiving files" : "Sending files").font(.headline).lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 4) {
-                        Text(context.attributes.title).lineLimit(1).truncationMode(.tail)
-                        if !context.state.amount.isEmpty {
-                            Text("· \(context.state.amount)").lineLimit(1).fixedSize()
-                        }
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    Text(context.state.amount)
+                        .lineLimit(1)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.incoming ? "arrow.down" : "arrow.up")
@@ -106,10 +97,11 @@ private struct Ring: View {
 private struct StopRing: View {
     let fraction: Double
     let incoming: Bool
+    let presentationID: String?
     let size: CGFloat
 
     var body: some View {
-        Button(intent: StopTransferIntent(incoming: incoming)) {
+        Button(intent: StopTransferIntent(incoming: incoming, presentationID: presentationID ?? "")) {
             ZStack {
                 Ring(fraction: fraction, size: size)
                 RoundedRectangle(cornerRadius: 2)
@@ -118,6 +110,7 @@ private struct StopRing: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(presentationID == nil)
         .accessibilityLabel(incoming ? "Stop receiving" : "Stop sending")
     }
 }

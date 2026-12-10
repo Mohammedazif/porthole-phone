@@ -122,30 +122,31 @@ struct SendChoiceSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                VStack(spacing: 0) {
-                    row("Photo Library", "Photos and videos", systemImage: "photo.on.rectangle") {
-                        choose(.photoLibrary)
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(spacing: 0) {
+                        row("Photo Library", "Photos and videos", systemImage: "photo.on.rectangle") {
+                            choose(.photoLibrary)
+                        }
+                        Divider().padding(.leading, 74)
+                        row("Files", "Documents and other files", systemImage: "folder.fill") {
+                            choose(.files)
+                        }
                     }
-                    Divider().padding(.leading, 74)
-                    row("Files", "Documents and other files", systemImage: "folder.fill") {
-                        choose(.files)
-                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    Text("Sending continues if you leave Porthole.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
                 }
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                Text("Sending continues if you leave Porthole.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
-                Spacer(minLength: 0)
+                .padding(20)
             }
-            .padding(20)
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Send to \(peerName)")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.height(300)])
+        .presentationDetents([.height(300), .large])
     }
 
     private func row(_ title: String, _ detail: String, systemImage: String,
