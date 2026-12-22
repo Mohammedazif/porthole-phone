@@ -163,6 +163,52 @@ enum PictureHash {
         }
     }
 
+    /// How well a picture agrees with the query, and its own pattern. The pattern is of the
+    /// picture alone, so two items are never called alike for the bars around them.
+    ///
+    /// On a whole screen those bars are most of what there is to compare: unrelated photos
+    /// of one shape scored 0.93. So the picture's own area has to agree as well, and where
+    /// it doesn't, that area is the score.
+    static func compare(_ query: [Double], pattern queryPattern: Pattern, side: Int, luma: [UInt8], width: Int,
+                        height: Int, placement: Placement, zooms: [Double] = [1]) -> (score: Double, pattern: Pattern) {
+        guard case .fit(let screen, _) = placement else {
+            // The picture at its best of a few zooms: the right one gains far more than a
+            // different one does. Copies are told apart by the unzoomed pattern, so two
+            // copies stay copies whichever zoom each scored best at.
+            var best = -1.0
+            var plain: Pattern?
+            for zoom in zooms {
+                let shown = pattern(cells(luma: luma, width: width, height: height,
+                                          placement: placement.zoomed(zoom), side: side), side: side)
+                if plain == nil { plain = shown }
+                best = max(best, similarity(queryPattern, shown))
+            }
+            return (best, plain ?? Pattern(parts: []))
+        }
+        guard width > 0, height > 0 else { return (-1, Pattern(parts: [])) }
+        let shape = Double(width) / Double(height)
+        let shown = cells(luma: luma, width: width, height: height, placement: placement, side: side)
+        let own = pattern(cells(luma: luma, width: width, height: height, placement: .crop(aspect: shape), side: side),
+                          side: side)
+        let whole = similarity(queryPattern, pattern(shown, side: side))
+        let inside = correlation(area(query, side: side, shape: shape, screen: screen),
+                                 area(shown, side: side, shape: shape, screen: screen))
+        return (inside < insideMin ? min(whole, inside) : whole, own)
+    }
+
+    /// The picture's own area on the whole screen has to agree at least this well.
+    static let insideMin = 0.5
+
+    /// Gradients inside the area a picture of this shape covers on the screen, without its
+    /// edges and without the parts Photos draws its bars and buttons over.
+    private static func area(_ cells: [Double], side n: Int, shape: Double, screen: Double) -> [Double] {
+        guard shape > 0, screen > 0 else { return [] }
+        let across = min(1, shape / screen), down = min(1, screen / shape)
+        let x = Int(((1 - across) / 2 * Double(n)).rounded(.up)) + 1
+        let y = Int(((1 - down) / 2 * Double(n)).rounded(.up)) + 1
+        return region(cells, side: n, top: max(y, n / 5), bottom: max(y, n / 5 + n / 16), left: x, right: max(x, n / 10))
+    }
+
     /// Photos' page colour behind one item: black, or white in light mode. Read from the
     /// screen's top and bottom rows, which are page and bars more than picture.
     static func background(_ t: [Double], side n: Int) -> Double {

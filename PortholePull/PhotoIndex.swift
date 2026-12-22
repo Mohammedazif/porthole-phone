@@ -41,6 +41,12 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     // Permission and snapshot changes invalidate work already in flight.
     private var libraryAccess: PHAuthorizationStatus?
     private var libraryGeneration = 0
+    /// Counts changes of what Porthole may see. A search ends with those, but goes on
+    /// when only the library changed: iCloud does that at any time, and every item is
+    /// checked again before it's sent.
+    private var accessGeneration = 0
+    /// The library generation the index was last brought up to.
+    private var indexedGeneration = -1
     private var videoGeneration = 0
     private var videoScanLibraryGeneration: Int?
     private var photosGeneration = 0
@@ -49,6 +55,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     private var fitKey = ""
     private var fitCells: [[UInt8]] = []
     // Held while the orders Photos shows are read, so a drag waits for a read under way.
+    // The last ones read stay available under `lock` meanwhile.
     private let gridLock = NSLock()
     private var gridPlaces: GridPlaces?
     private static let photoPixelBudget = 128 * 1024 * 1024
@@ -148,6 +155,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
 
     private func invalidateLocked(access: PHAuthorizationStatus) {
         libraryAccess = access
+        accessGeneration += 1
         libraryGeneration += 1
         photosGeneration += 1
         videoGeneration += 1
@@ -157,6 +165,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         videoSkipped = 0
         fitKey = ""
         fitCells.removeAll()
+        gridPlaces = nil
         if access != .authorized && access != .limited {
             for name in ["photo-index-v2.bin", "video-frames-v2.bin", Self.tokenName] {
                 if let url = Self.cacheURL(name) { try? FileManager.default.removeItem(at: url) }
@@ -201,6 +210,13 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             && PHPhotoLibrary.authorizationStatus(for: .readWrite) == libraryAccess
     }
 
+    private func mayStillSee(_ generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == accessGeneration && (libraryAccess == .authorized || libraryAccess == .limited)
+            && PHPhotoLibrary.authorizationStatus(for: .readWrite) == libraryAccess
+    }
+
     private static func itemCount(_ count: Int) -> String {
         "\(count) \(count == 1 ? "item" : "items")"
     }
@@ -241,8 +257,10 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         /// Best and runner-up video scores, for the PC log.
         var video = ""
         var videoUnavailable = false
-        /// Two different pictures that both clear the minimum when neither wins.
+        /// Items to ask about when none is surely the one: shots of one scene, or a likely one.
         var choices: [String] = []
+        /// It is one of `choices`; searching further can't help.
+        var certainChoice = false
         var failure: Failure = .noMatch
     }
 
@@ -270,6 +288,8 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     }
 
     /// The picture the PC cut out first, then the whole screen; photos, then videos.
+    /// An item that was just taken or edited isn't indexed for a few seconds: when nothing
+    /// is found, the search is repeated once the index has caught up.
     func match(hash: UInt64, aspect: Double, thumb: [Double]?, detail: [Double]? = nil,
                screen: Screen? = nil, grid: GridMatch.Query? = nil, isCancelled: @escaping () -> Bool = { false },
                progress: ((String) -> Void)? = nil) -> Match {
@@ -277,11 +297,37 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             return Match()
         }
         lock.lock()
-        let generation = libraryGeneration
+        let access = accessGeneration, version = photosGeneration
         lock.unlock()
         let deadline = DispatchTime.now() + .seconds(14)
-        let authorized = { !isCancelled() && self.isCurrent(generation) }
+        let authorized = { !isCancelled() && self.mayStillSee(access) }
         let current = { DispatchTime.now() < deadline && authorized() }
+        let first = search(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen, grid: grid,
+                           deadline: deadline, authorized: authorized, current: current, progress: progress)
+        guard first.asset == nil, first.choices.isEmpty, waitForIndex(newerThan: version, current: current) else { return first }
+        var again = search(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen, grid: grid,
+                           deadline: deadline, authorized: authorized, current: current, progress: progress)
+        again.note = "again after a library change; " + again.note
+        return again
+    }
+
+    /// True when the index was updated since that version, or is within a few seconds.
+    private func waitForIndex(newerThan version: Int, current: () -> Bool) -> Bool {
+        let limit = DispatchTime.now() + .seconds(7)
+        while current(), DispatchTime.now() < limit {
+            lock.lock()
+            let newer = photosGeneration != version, behind = indexedGeneration != libraryGeneration
+            lock.unlock()
+            if newer { return true }
+            if !behind { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return false
+    }
+
+    private func search(hash: UInt64, aspect: Double, thumb: [Double]?, detail: [Double]?, screen: Screen?,
+                        grid: GridMatch.Query?, deadline: DispatchTime, authorized: @escaping () -> Bool,
+                        current: @escaping () -> Bool, progress: ((String) -> Void)?) -> Match {
         guard current() else { return Match() }
         // The thumbnails around it name its place in the library. Only when they don't is it
         // searched for on its own.
@@ -297,22 +343,25 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             result.note = placed.match.note + (result.note.isEmpty ? "" : "; " + result.note)
         }
         if let near = placed.near {
-            // Two searches that disagree are not one sure match: the person chooses.
+            // The place and the look name different items. Shots of one scene can be mixed up,
+            // so the person chooses. When they are nothing alike, the look is right: the one on
+            // screen can't look like both.
             if let asset = result.asset, asset.localIdentifier != near {
-                result.asset = nil
-                result.choices = [near, asset.localIdentifier]
-            } else if !result.choices.isEmpty, !result.choices.contains(near) {
+                if looksAlike(near, asset.localIdentifier) {
+                    result.asset = nil
+                    result.choices = [near, asset.localIdentifier]
+                }
+            } else if let choice = result.choices.first, !result.choices.contains(near), looksAlike(near, choice) {
                 result.choices = [near] + result.choices.prefix(3)
             }
         }
         guard authorized() else { return Match(failure: .libraryUpdated) }
         if DispatchTime.now() >= deadline, !result.videoUnavailable {
             result.asset = nil
-            result.choices.removeAll()
-            result.failure = .timedOut
+            if result.choices.isEmpty { result.failure = .timedOut }
         } else if result.asset == nil, result.choices.isEmpty {
             lock.lock()
-            let preparing = videoScanLibraryGeneration == generation
+            let preparing = videoScanLibraryGeneration == libraryGeneration
             let unavailable = videoTotal > videos.count
             lock.unlock()
             if result.videoUnavailable { result.failure = .videosUnavailable }
@@ -322,10 +371,26 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         return result
     }
 
+    /// Whether two library items are pictures of the same thing, by their small copies.
+    private func looksAlike(_ a: String, _ b: String) -> Bool {
+        lock.lock()
+        let items = photos
+        lock.unlock()
+        let pair = [a, b].compactMap { id in items.first { $0.localIdentifier == id } }
+        guard pair.count == 2 else { return false }
+        let side = PictureHash.thumbSide
+        let patterns = pair.map {
+            PictureHash.pattern(PictureHash.cells(luma: $0.luma, width: $0.gridW, height: $0.gridH,
+                                                  placement: .crop(aspect: 1), side: side), side: side)
+        }
+        return PictureHash.similarity(patterns[0], patterns[1]) >= MatchVerdict.alike
+    }
+
     // MARK: The place in Photos' grid
 
     /// Every order Photos can show the library in, as indexes into one list of items.
     private final class GridPlaces {
+        let accessGeneration: Int
         let libraryGeneration: Int
         let photosGeneration: Int
         let library: GridMatch.Library
@@ -333,8 +398,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         /// Identifiers by index: the indexed photos, then items without a small copy.
         let ids: [String]
 
-        init(libraryGeneration: Int, photosGeneration: Int, library: GridMatch.Library,
+        init(accessGeneration: Int, libraryGeneration: Int, photosGeneration: Int, library: GridMatch.Library,
              orders: [GridMatch.Order], ids: [String]) {
+            self.accessGeneration = accessGeneration
             self.libraryGeneration = libraryGeneration
             self.photosGeneration = photosGeneration
             self.library = library
@@ -360,20 +426,28 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         }
     }
 
+    /// The orders read last, and whether the library is still as it was then.
+    private func lastPlaces() -> (places: GridPlaces, fresh: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let gridPlaces, gridPlaces.accessGeneration == accessGeneration else { return nil }
+        return (gridPlaces, gridPlaces.libraryGeneration == libraryGeneration && gridPlaces.photosGeneration == photosGeneration)
+    }
+
     /// The orders for the library as it is now; read again only after it changed.
     private func places(wait: TimeInterval, current: @escaping () -> Bool) -> GridPlaces? {
         guard gridLock.lock(before: Date(timeIntervalSinceNow: wait)) else { return nil }
         defer { gridLock.unlock() }
+        let last = lastPlaces()
+        if let last, last.fresh { return last.places }
         lock.lock()
-        let items = photos, library = libraryGeneration, version = photosGeneration
+        let items = photos, library = libraryGeneration, version = photosGeneration, access = accessGeneration
         lock.unlock()
-        if let gridPlaces, gridPlaces.libraryGeneration == library, gridPlaces.photosGeneration == version { return gridPlaces }
         guard !items.isEmpty, current() else { return nil }
         let pictures: GridMatch.Library
-        if let gridPlaces, gridPlaces.photosGeneration == version {
-            pictures = gridPlaces.library
+        if let last, last.places.photosGeneration == version {
+            pictures = last.places.library
         } else {
-            gridPlaces = nil
             pictures = GridMatch.Library(items.map { GridMatch.Picture(luma: $0.luma, width: $0.gridW, height: $0.gridH) })
         }
         var ids = items.map(\.localIdentifier)
@@ -428,20 +502,35 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             }
         }
         guard current(), !orders.isEmpty else { return nil }
-        let made = GridPlaces(libraryGeneration: library, photosGeneration: version, library: pictures,
-                              orders: orders, ids: ids)
+        let made = GridPlaces(accessGeneration: access, libraryGeneration: library, photosGeneration: version,
+                              library: pictures, orders: orders, ids: ids)
+        lock.lock()
+        defer { lock.unlock() }
+        guard access == accessGeneration else { return nil }
         gridPlaces = made
         return made
     }
 
     private func matchGrid(_ grid: GridMatch.Query, aspect: Double, thumb: [Double]?, detail: [Double]?,
                            current: @escaping () -> Bool) -> GridResult {
+        // Reading the orders takes seconds, and every change in the library asks for it again.
+        // The last ones nearly always hold the place already.
+        if let last = lastPlaces(), !last.fresh {
+            let result = place(grid, in: last.places, readMs: 0, aspect: aspect, thumb: thumb, detail: detail, current: current)
+            if result.match.asset != nil { return result }
+        }
         let started = DispatchTime.now()
         // The search for the one thumbnail needs its share of the time too.
         guard let places = self.places(wait: 4, current: current) else { return GridResult(match: Match(note: "grid not ready")) }
-        let readMs = Parallel.ms(since: started)
+        return place(grid, in: places, readMs: Parallel.ms(since: started), aspect: aspect, thumb: thumb, detail: detail,
+                     current: current)
+    }
+
+    private func place(_ grid: GridMatch.Query, in places: GridPlaces, readMs: Int, aspect: Double, thumb: [Double]?,
+                       detail: [Double]?, current: @escaping () -> Bool) -> GridResult {
+        let started = DispatchTime.now()
         let found = GridMatch.find(grid, in: places.library, orders: places.orders, current: current)
-        var result = GridResult(match: Match(note: found.note + " ms orders \(readMs) find \(Parallel.ms(since: started) - readMs)"))
+        var result = GridResult(match: Match(note: found.note + " ms orders \(readMs) find \(Parallel.ms(since: started))"))
         guard current() else { return result }
         func asset(_ item: Int) -> PHAsset? {
             PHAsset.fetchAssets(withLocalIdentifiers: [places.ids[item]], options: nil).firstObject
@@ -472,8 +561,13 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 if result.match.asset != nil { return result }
             }
         }
+        // Only shots of one scene are worth a question. Of neighbours that look nothing alike,
+        // the search for the one thumbnail finds the right one.
         let choices = found.choices.filter { asset($0) != nil }.map { places.ids[$0] }
-        if choices.count > 1 { result.match.choices = choices }
+        if let first = choices.first {
+            let alike = [first] + choices.dropFirst().filter { looksAlike(first, $0) }
+            if alike.count > 1 { result.match.choices = alike }
+        }
         return result
     }
 
@@ -483,23 +577,25 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         // With no edges to find, the PC sends the whole screen as the picture too.
         let onlyScreen = screen != nil && thumb == screen?.thumb
         var found = Match()
+        // Look-alikes to ask about if nothing turns out to be the one, videos included.
+        var maybe: [String] = []
         if !onlyScreen {
             found = matchPhotos(hash: hash, aspect: aspect, thumb: thumb, detail: detail, current: current)
-            if found.asset != nil || !found.choices.isEmpty { return found }
+            if found.asset != nil || found.certainChoice { return found }
+            maybe = found.choices
+            found.choices = []
         }
-        guard current() else { return Match() }
+        guard current() else { return found }
         if let screen {
             progress?("Analyzing shared screen")
             let fitted = matchFitted(screen, current: current)
             found.note += (found.note.isEmpty ? "" : " ") + "screen " + fitted.note
-            if let asset = fitted.asset {
-                found.asset = asset
-                return found
-            }
-            if !fitted.choices.isEmpty {
+            if fitted.asset != nil || fitted.certainChoice {
+                found.asset = fitted.asset
                 found.choices = fitted.choices
                 return found
             }
+            if maybe.isEmpty { maybe = fitted.choices }
         }
         var videoNotes: [String] = []
         if !onlyScreen, let thumb, thumb.count == PictureHash.thumbSide * PictureHash.thumbSide {
@@ -524,47 +620,57 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             found.videoUnavailable = found.videoUnavailable || video.unavailable
             found.choices = video.choices
         }
+        if found.choices.isEmpty { found.choices = maybe }
         found.video = videoNotes.joined(separator: " ")
         return found
     }
 
-    /// The winner, if it leads every different picture by enough. Candidates that are
-    /// copies of the winner do not count against it; among those copies the largest
-    /// file wins, since that is the camera original rather than a saved copy.
-    private static func decide(_ ranked: [Candidate], min: Double) -> (id: String?, note: String, choices: [String]) {
-        guard let top = ranked.first else { return (nil, "none", []) }
-        var runner = -1.0
-        var runnerId: String?
-        var copies = [top.id]
-        for other in ranked.dropFirst() {
-            if PictureHash.similarity(top.pattern, other.pattern) >= PictureHash.copyMin {
-                if top.score - other.score < PictureHash.requiredGap(top.score) { copies.append(other.id) }
-                continue
-            }
-            runner = other.score
-            runnerId = other.id
-            break
-        }
-        var note = String(format: "%.3f %.3f", top.score, max(runner, -1))
-        if copies.count > 1 { note += " copies \(copies.count)" }
-        guard top.score >= min, top.score - runner >= PictureHash.requiredGap(top.score) else {
-            var choices: [String] = []
-            if let runnerId, top.score >= min, runner >= min {
-                choices = [top.id, runnerId]
-            }
-            return (nil, note, choices)
-        }
-        guard copies.count > 1 else { return (top.id, note, []) }
-        let assets = PHAsset.fetchAssets(withLocalIdentifiers: copies, options: nil)
+    /// Among copies of one picture the largest file wins, since that is the camera
+    /// original rather than a saved copy.
+    private static func original(among copies: [String]) -> String? {
+        guard copies.count > 1 else { return copies.first }
         var best: PHAsset?
-        assets.enumerateObjects { asset, _, _ in
+        PHAsset.fetchAssets(withLocalIdentifiers: copies, options: nil).enumerateObjects { asset, _, _ in
             guard let current = best else { best = asset; return }
             let size = asset.pixelWidth * asset.pixelHeight
             let bestSize = current.pixelWidth * current.pixelHeight
             let older = (asset.creationDate ?? .distantFuture) < (current.creationDate ?? .distantFuture)
             if size > bestSize || (size == bestSize && older) { best = asset }
         }
-        return (best?.localIdentifier ?? top.id, note, [])
+        return best?.localIdentifier ?? copies.first
+    }
+
+    /// The best score, that of the next different picture, and the best one's copies.
+    private static func summary(_ ranked: [Candidate]) -> (best: Double, runner: Double, copies: [String], note: String) {
+        guard let top = ranked.first else { return (-1, -1, [], "none") }
+        var runner = -1.0
+        var copies = [top.id]
+        for other in ranked.dropFirst() {
+            guard PictureHash.similarity(top.pattern, other.pattern) >= PictureHash.copyMin else {
+                runner = other.score
+                break
+            }
+            // Copies of one picture score the same. A shot taken a moment later scores a
+            // little lower, and must not stand in for the right one.
+            if top.score - other.score < 0.005 { copies.append(other.id) }
+        }
+        return (top.score, runner, copies, String(format: "%.3f %.3f", top.score, runner)
+                + (copies.count > 1 ? " copies \(copies.count)" : ""))
+    }
+
+    private struct Closer {
+        var id: String?
+        var note: String
+        var choices: [String] = []
+        var best = -1.0
+        /// Items compared by the picture they have now rather than by the index's copy of it.
+        var seen = Set<String>()
+
+        /// The item, unless it was only compared by a copy that is out of date.
+        func asset(_ id: String, indexed modified: Double) -> PHAsset? {
+            seen.contains(id) ? PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+                : PhotoIndex.currentAsset(id, modified: modified)
+        }
     }
 
     /// Ranked by the index's small copies, then the close ones again on sharper copies.
@@ -573,58 +679,49 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     /// than none, and a page of text can look like a list on a phone at 32 cells.
     private func closerLook(_ ranked: [Candidate], items: [IndexedPhoto], at position: [String: Int],
                             placement: @escaping (Candidate) -> PictureHash.Placement, detail: [Double]?,
-                            thumb: [Double], current: @escaping () -> Bool) -> (id: String?, note: String, choices: [String]) {
-        guard current() else { return (nil, "cancelled", []) }
-        let first = Self.decide(ranked, min: PictureHash.gradientMin)
-        guard let top = ranked.first else { return first }
-        let runner = ranked.count > 1 ? ranked[1].score : -1
-        if detail == nil, first.id != nil, top.score >= 0.92, top.score - runner >= 0.10 { return first }
-        guard top.score >= 0.4 else { return first }
+                            thumb: [Double], current: @escaping () -> Bool) -> Closer {
+        guard current() else { return Closer(id: nil, note: "cancelled") }
+        let first = Self.summary(ranked)
+        guard first.best >= 0.4, let top = ranked.first else { return Closer(id: nil, note: first.note) }
+        if detail == nil, first.best >= 0.92, first.best - first.runner >= 0.10 {
+            return Closer(id: Self.original(among: first.copies), note: first.note, best: first.best)
+        }
         let close = ranked.prefix(8).filter { $0.score >= top.score - 0.15 }
         let side = detail != nil ? PictureHash.detailSide : PictureHash.thumbSide
-        let query = PictureHash.pattern(detail ?? thumb, side: side)
+        let cells = detail ?? thumb
+        let query = PictureHash.pattern(cells, side: side)
         // Photos draws each sharper copy in its own time: ask for them all at once.
         let candidates = Array(close)
-        var refined: [Candidate] = Parallel.map(candidates.count, serialBelow: 2) { (k: Int) -> Candidate? in
+        let compared: [(candidate: Candidate, seen: Bool)] = Parallel.map(candidates.count, serialBelow: 2) { (k: Int) -> (candidate: Candidate, seen: Bool)? in
             guard current() else { return nil }
             let candidate = candidates[k]
             guard let index = position[candidate.id] else { return nil }
             let photo = items[index]
-            guard let asset = Self.currentAsset(candidate.id, modified: photo.modified) else { return nil }
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [candidate.id], options: nil).firstObject else { return nil }
             let luma: [UInt8], width: Int, height: Int
-            if let sampled = Self.render(asset, longSide: 320, current: current) {
+            let sampled = Self.render(asset, longSide: 320, current: current)
+            if let sampled {
                 (luma, width, height) = (sampled.luma, sampled.width, sampled.height)
             } else {
+                // iOS updates an item's date for its own reasons too, so an item that changed
+                // is still compared, but only by its picture of now.
+                guard (asset.modificationDate?.timeIntervalSince1970 ?? 0) == photo.modified else { return nil }
                 (luma, width, height) = (photo.luma, photo.gridW, photo.gridH)
             }
-            // Each candidate at its best of a few zooms: the right one gains far more than
-            // a different picture does, so the lead grows.
-            // Copies are told apart by the unzoomed pattern, so two copies stay copies
-            // whichever zoom each scored best at.
-            var best = -1.0
-            var plain: PictureHash.Pattern?
-            for zoom in PictureHash.zooms {
-                let cells = PictureHash.cells(luma: luma, width: width, height: height,
-                                              placement: placement(candidate).zoomed(zoom), side: side)
-                let pattern = PictureHash.pattern(cells, side: side)
-                if plain == nil { plain = pattern }
-                best = max(best, PictureHash.similarity(query, pattern))
-            }
-            guard let plain else { return nil }
-            return Candidate(id: candidate.id, score: best, pattern: plain, along: candidate.along)
+            let found = PictureHash.compare(cells, pattern: query, side: side, luma: luma, width: width, height: height,
+                                            placement: placement(candidate), zooms: PictureHash.zooms)
+            return (Candidate(id: candidate.id, score: found.score, pattern: found.pattern, along: candidate.along), sampled != nil)
         }.compactMap { $0 }
-        refined.sort { $0.score > $1.score }
-        let minimum = detail != nil ? PictureHash.detailMin : PictureHash.gradientMin
-        let closer = Self.decide(refined, min: minimum)
-        let note = first.note + " detail " + closer.note
-        if let id = closer.id, let best = refined.first {
-            // Weak detail matches between similar screenshots need a choice.
-            if best.score >= 0.85 { return (id, note, []) }
-            let choices = [id] + refined.filter { $0.id != id && $0.score >= minimum - 0.15 }.prefix(2).map(\.id)
-            return (nil, note + " confirm", choices)
+        let refined = compared.map(\.candidate).sorted { $0.score > $1.score }
+        let second = Self.summary(refined)
+        var closer = Closer(id: nil, note: first.note + " detail " + second.note, best: second.best,
+                            seen: Set(compared.filter(\.seen).map(\.candidate.id)))
+        switch MatchVerdict.judge(refined.map { ($0.score, $0.pattern) }, roughLead: first.best - first.runner) {
+        case .sure: closer.id = Self.original(among: second.copies)
+        case .ask(let which): closer.choices = which.map { refined[$0].id }
+        case .none: break
         }
-        let choices = closer.choices.isEmpty ? first.choices : closer.choices
-        return (nil, note + (first.id != nil ? " unconfirmed" : ""), choices)
+        return closer
     }
 
     private func matchPhotos(hash: UInt64, aspect: Double, thumb: [Double]?, detail: [Double]?,
@@ -709,19 +806,22 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                                  detail: detail, thumb: thumb, current: current)
         verdict.note += " ms hash \(hashMs) rank \(rankMs) look \(Parallel.ms(since: started) - hashMs - rankMs)"
         if let id = verdict.id, let index = position[id],
-           let asset = Self.currentAsset(id, modified: items[index].modified) {
+           let asset = verdict.asset(id, indexed: items[index].modified) {
             return Match(asset: asset, closest: distances[index], note: verdict.note)
         }
-        return Match(asset: nil, closest: bestDistance, note: verdict.note,
-                     choices: Self.currentChoices(verdict.choices, items: items, position: position))
+        var match = Match(asset: nil, closest: bestDistance, note: verdict.note)
+        match.choices = Self.currentChoices(verdict, items: items, position: position)
+        match.certainChoice = match.choices.count > 1 && verdict.best >= MatchVerdict.certain
+        return match
     }
 
-    private static func currentChoices(_ ids: [String], items: [IndexedPhoto], position: [String: Int]) -> [String] {
-        let valid = ids.filter { id in
+    private static func currentChoices(_ verdict: Closer, items: [IndexedPhoto], position: [String: Int]) -> [String] {
+        let valid = verdict.choices.filter { id in
             guard let index = position[id] else { return false }
-            return currentAsset(id, modified: items[index].modified) != nil
+            return verdict.asset(id, indexed: items[index].modified) != nil
         }
-        return valid.count > 1 ? valid : []
+        // One of several is gone: what's left isn't a choice any more.
+        return valid.count == verdict.choices.count ? valid : []
     }
 
     /// Candidates scored at every cut position in the ranking above.
@@ -751,7 +851,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
 
     /// Every library photo placed on the whole screen the way Photos shows it. A quick
     /// pass at 16 cells keeps the 300 closest; those are compared properly.
-    private func matchFitted(_ screen: Screen, current: @escaping () -> Bool) -> (asset: PHAsset?, note: String, choices: [String]) {
+    private func matchFitted(_ screen: Screen, current: @escaping () -> Bool) -> Match {
         lock.lock()
         let items = photos
         let generation = photosGeneration
@@ -762,9 +862,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let quickSide = PictureHash.videoSide
         guard !items.isEmpty, screen.thumb.count == PictureHash.thumbSide * PictureHash.thumbSide,
               let quick = PictureHash.FrameQuery(cells: PictureHash.shrink(screen.thumb, to: quickSide), side: quickSide)
-        else { return (nil, "none", []) }
+        else { return Match(note: "none") }
         let background = PictureHash.background(screen.thumb, side: PictureHash.thumbSide)
-        guard (0...255).contains(background) else { return (nil, "invalid preview", []) }
+        guard (0...255).contains(background) else { return Match(note: "invalid preview") }
         let key = "\(generation) \(screen.aspect) \(background)"
         let all: [[UInt8]]
         if key == cachedKey && cachedCells.count == items.count {
@@ -777,7 +877,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                                          placement: placement, side: quickSide, samples: 2)
                     .map { UInt8(min(255, max(0, $0.rounded()))) }
             }
-            guard current() else { return (nil, "cancelled", []) }
+            guard current() else { return Match(note: "cancelled") }
             lock.lock()
             if photosGeneration == generation {
                 fitKey = key
@@ -795,21 +895,23 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let shortlist = Array(rough.prefix(300))
         var ranked: [Candidate] = Parallel.map(shortlist.count, serialBelow: 2) { (k: Int) -> Candidate in
             let photo = items[shortlist[k].index]
-            let cells = PictureHash.cells(luma: photo.luma, width: photo.gridW, height: photo.gridH,
-                                          placement: placement, side: side)
-            let pattern = PictureHash.pattern(cells, side: side)
-            return Candidate(id: photo.localIdentifier, score: PictureHash.similarity(query, pattern),
-                             pattern: pattern)
+            let found = PictureHash.compare(screen.thumb, pattern: query, side: side, luma: photo.luma,
+                                            width: photo.gridW, height: photo.gridH, placement: placement)
+            return Candidate(id: photo.localIdentifier, score: found.score, pattern: found.pattern)
         }
         var position: [String: Int] = [:]
         for entry in shortlist { position[items[entry.index].localIdentifier] = entry.index }
         ranked.sort { $0.score > $1.score }
         let verdict = closerLook(ranked, items: items, at: position, placement: { _ in placement },
                                  detail: screen.detail.isEmpty ? nil : screen.detail, thumb: screen.thumb, current: current)
-        guard let id = verdict.id, let index = position[id] else {
-            return (nil, verdict.note, Self.currentChoices(verdict.choices, items: items, position: position))
+        var match = Match(note: verdict.note)
+        if let id = verdict.id, let index = position[id] {
+            match.asset = verdict.asset(id, indexed: items[index].modified)
+        } else {
+            match.choices = Self.currentChoices(verdict, items: items, position: position)
+            match.certainChoice = match.choices.count > 1 && verdict.best >= MatchVerdict.certain
         }
-        return (Self.currentAsset(id, modified: items[index].modified), verdict.note, [])
+        return match
     }
 
     private struct VideoMatch {
@@ -878,11 +980,8 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let top = byGrad[0].grad
         let runner = byGrad.count > 1 ? byGrad[1].grad : -1
         var note = String(format: "video %.3f %.3f ", top, runner) + read + " ms \(Parallel.ms(since: started))"
-        let leading = entries[byGrad[0].index]
-        if !fitted, top >= PictureHash.videoMin, top - runner >= PictureHash.videoGap,
-           let asset = Self.currentAsset(leading.localIdentifier, modified: leading.modified) {
-            return VideoMatch(asset: asset, note: note)
-        }
+        // Far ahead of every other video: a real frame of this one alone settles it.
+        let ahead = !fitted && top >= PictureHash.videoMin && top - runner >= PictureHash.videoGap
 
         // Decoding takes seconds. When no video is even near, such as on the home screen,
         // answer now. A video dragged mid-motion scored 0.44 here before it was refined.
@@ -894,53 +993,69 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         // moves. Decode real frames around the closest moments of a short list.
         var seen = Set<Int>()
         var shortlist: [Coarse] = []
-        for c in coarse.sorted(by: { $0.rank > $1.rank }).prefix(10) + byGrad.prefix(4) where !seen.contains(c.index) {
+        for c in (ahead ? byGrad.prefix(1) : []) + coarse.sorted(by: { $0.rank > $1.rank }).prefix(10) + byGrad.prefix(4)
+        where !seen.contains(c.index) {
             seen.insert(c.index)
             shortlist.append(c)
         }
         let detailSide = detail != nil ? PictureHash.detailSide : PictureHash.thumbSide
         let detailQuery = PictureHash.pattern(detail ?? thumb, side: detailSide)
+        // A frame between the ones tried is a little off, so a lower score will do. Not for
+        // the whole screen: the bars around the picture raise the score of any video.
+        let minimum = detail != nil ? PictureHash.detailMin : PictureHash.gradientMin
         var refined: [Candidate] = []
-        var sources: [String: VideoEntry] = [:]
         var unavailable = 0
         for (n, candidate) in shortlist.enumerated() {
             guard current() else { unavailable += shortlist.count - n; break }
             progress?("Analyzing video matches · \(n + 1)/\(shortlist.count)")
             let entry = entries[candidate.index]
             let candidateDeadline = min(deadline, .now() + .seconds(3))
-            guard let asset = Self.currentAsset(entry.localIdentifier, modified: entry.modified),
+            // Its frames are read again here, so a changed date doesn't matter.
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [entry.localIdentifier], options: nil).firstObject,
                   let video = Self.loadVideo(asset, deadline: min(deadline, .now() + .seconds(2)), current: current)
-            else { unavailable += 1; continue }
+            else {
+                unavailable += 1
+                // Only in iCloud: nothing here to check it by, so the person confirms it.
+                if n == 0, ahead, current(), Self.exists(entry.localIdentifier) {
+                    return VideoMatch(note: note + " refinement unavailable", choices: [entry.localIdentifier], unavailable: true)
+                }
+                continue
+            }
             let times = PictureHash.refinementTimes(duration: asset.duration,
                                                     anchors: candidate.anchors.map { entry.frames[$0].seconds })
-            guard let found = Self.bestFrame(in: video, times: times, placement: placement, query: detailQuery,
-                                             side: detailSide, deadline: candidateDeadline, current: current)
+            guard let found = Self.bestFrame(in: video, times: times, placement: placement, query: detail ?? thumb,
+                                             pattern: detailQuery, side: detailSide, deadline: candidateDeadline, current: current)
             else { unavailable += 1; continue }
             refined.append(Candidate(id: entry.localIdentifier, score: found.score, pattern: found.pattern))
-            sources[entry.localIdentifier] = entry
+            if n == 0, ahead, found.score >= minimum {
+                return VideoMatch(asset: asset, note: note + String(format: " refined %.3f alone", found.score))
+            }
         }
         refined.sort { $0.score > $1.score }
-        let minimum = detail != nil ? PictureHash.detailMin : PictureHash.gradientMin
+        let close = Self.summary(refined)
+        note += " refined " + close.note + " tried \(refined.count)"
+        func assets(_ ids: [String]) -> [PHAsset] {
+            ids.compactMap { PHAsset.fetchAssets(withLocalIdentifiers: [$0], options: nil).firstObject }
+        }
+        var choices: [String] = []
+        var sure = false
+        switch MatchVerdict.judge(refined.map { ($0.score, $0.pattern) }, roughLead: top - runner) {
+        case .sure: sure = true
+        case .ask(let which): choices = which.map { refined[$0].id }
+        case .none: break
+        }
+        if !fitted, close.best >= minimum, close.best - close.runner >= PictureHash.requiredGap(close.best) { sure = true }
         if unavailable > 0 {
             // Missing evidence cannot break a tie in favor of the remaining videos.
-            let choices = refined.lazy.filter { $0.score >= minimum }.compactMap { candidate -> String? in
-                guard let entry = sources[candidate.id] else { return nil }
-                return Self.currentAsset(candidate.id, modified: entry.modified)?.localIdentifier
-            }.prefix(2)
+            if sure, let best = refined.first { choices = [best.id] }
             return VideoMatch(note: note + " refinement unavailable \(unavailable)/\(shortlist.count)",
-                              choices: Array(choices), unavailable: true)
+                              choices: assets(choices).map(\.localIdentifier), unavailable: true)
         }
-        let verdict = Self.decide(refined, min: minimum)
-        note += " refined " + verdict.note + " tried \(refined.count)"
-        if let id = verdict.id, let entry = sources[id] {
-            let asset = Self.currentAsset(id, modified: entry.modified)
+        if sure, let id = Self.original(among: close.copies) {
+            let asset = assets([id]).first
             return VideoMatch(asset: asset, note: note, unavailable: asset == nil)
         }
-        let choices = verdict.choices.compactMap { id -> String? in
-            guard let entry = sources[id] else { return nil }
-            return Self.currentAsset(id, modified: entry.modified)?.localIdentifier
-        }
-        return VideoMatch(note: note, choices: choices, unavailable: choices.count < verdict.choices.count)
+        return VideoMatch(note: note, choices: assets(choices).map(\.localIdentifier))
     }
 
     private final class CallbackResults<Value>: @unchecked Sendable {
@@ -972,6 +1087,10 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             accepting = false
             return remaining == 0 && current() ? values : nil
         }
+    }
+
+    private static func exists(_ id: String) -> Bool {
+        PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject != nil
     }
 
     private static func loadVideo(_ asset: PHAsset, deadline: DispatchTime,
@@ -1022,7 +1141,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     }
 
     private static func bestFrame(in video: AVAsset, times: [Double], placement: PictureHash.Placement,
-                                  query: PictureHash.Pattern, side: Int, deadline: DispatchTime,
+                                  query: [Double], pattern: PictureHash.Pattern, side: Int, deadline: DispatchTime,
                                   current: @escaping () -> Bool) -> (score: Double, pattern: PictureHash.Pattern)? {
         let tolerance = CMTime(value: 1, timescale: 60)
         guard let frames = videoFrames(in: video, times: times, maxSide: 256, tolerance: tolerance,
@@ -1030,11 +1149,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         var best: (score: Double, pattern: PictureHash.Pattern)?
         for (_, sampled) in frames {
             guard current() else { return nil }
-            let cells = PictureHash.cells(luma: sampled.luma, width: sampled.width, height: sampled.height,
-                                          placement: placement, side: side)
-            let pattern = PictureHash.pattern(cells, side: side)
-            let score = PictureHash.similarity(query, pattern)
-            if score > (best?.score ?? -2) { best = (score, pattern) }
+            let found = PictureHash.compare(query, pattern: pattern, side: side, luma: sampled.luma,
+                                            width: sampled.width, height: sampled.height, placement: placement)
+            if found.score > (best?.score ?? -2) { best = found }
         }
         return best
     }
@@ -1198,6 +1315,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         var nextVideos = videos
         lock.unlock()
         guard !changes.changed.isEmpty || !changes.deleted.isEmpty else {
+            lock.lock()
+            if isCurrentLocked(generation) { indexedGeneration = generation }
+            lock.unlock()
             saveToken(token, generation: generation)
             return true
         }
@@ -1240,6 +1360,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             videos = nextVideos
             videoTotal = nextVideos.count
             photosGeneration += 1
+            indexedGeneration = generation
             fitKey = ""
             fitCells.removeAll()
         }
@@ -1334,6 +1455,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                 if accepted {
                     self.photos = finished
                     self.photosGeneration += 1
+                    self.indexedGeneration = generation
                     self.fitKey = ""
                     self.fitCells.removeAll()
                 }

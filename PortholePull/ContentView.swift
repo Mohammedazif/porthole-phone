@@ -55,7 +55,7 @@ struct ContentView: View {
     @AppStorage(PhoneAppearance.preferenceKey) private var appearance: PhoneAppearance = .system
     @State private var activeSheet: PhoneSheet?
     @State private var lastSheet: PhoneSheet?
-    @State private var offeredChoiceIDs: [String]?
+    @State private var offeredChoiceRound = 0
     @State private var confirmedPhotoChoice = false
     @State private var pendingFiles: [(reference: ReceivedFileReference, action: ReceivedFileAction)] = []
     @State private var openingFile: ReceivedFileReference?
@@ -265,7 +265,6 @@ struct ContentView: View {
             if tab != 0 { pendingWidgetShortcut = nil }
         }
         .onChange(of: client.choiceIDs) { _, choices in
-            if choices.isEmpty { offeredChoiceIDs = nil }
             if case .photoChoice(_, let ids) = activeSheet, choices != ids { activeSheet = nil }
             presentNextSheet()
         }
@@ -506,9 +505,9 @@ struct ContentView: View {
             showSheet(.sendReview(selection.peer))
             return
         }
-        if let peer = client.fileSendPeer, !client.choiceIDs.isEmpty, offeredChoiceIDs != client.choiceIDs {
+        if let peer = client.fileSendPeer, !client.choiceIDs.isEmpty, offeredChoiceRound != client.choiceRound {
             let ids = client.choiceIDs
-            offeredChoiceIDs = ids
+            offeredChoiceRound = client.choiceRound
             showSheet(.photoChoice(peer, ids))
             return
         }
@@ -2092,7 +2091,7 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     Text(ids.count == 1 ? "Review matching item" : "Select a matching item")
                         .font(.title2.bold())
-                    Text("The selected photo or video will send its unedited original to \(peer.name), including any metadata saved in the original file.")
+                    Text("The photo or video you choose is sent to \(peer.name) as it looks in Photos, including its metadata.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -2106,11 +2105,11 @@ struct ContentView: View {
                             } label: {
                                 VStack(spacing: 8) {
                                     ChoiceThumb(id: id, number: ids.count == 1 ? nil : offset + 1)
-                                    Text("Send original").font(.footnote.weight(.semibold))
+                                    Text("Send").font(.footnote.weight(.semibold))
                                 }
                             }
                             .buttonStyle(.plain)
-                            .accessibilityHint("Send the unedited original to \(peer.name)")
+                            .accessibilityHint("Send this item to \(peer.name)")
                         }
                     }
                     .disabled(confirmedPhotoChoice || client.fileSendPeer?.id != peer.id || client.choiceIDs != ids)

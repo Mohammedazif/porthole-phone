@@ -217,6 +217,8 @@ func testProtocolNames() {
         require(name.count <= 78 && name.contains(".") && !name.hasPrefix(".") && !name.contains("/") && !name.contains(" ") && !name.contains("\n"), "unsafe wire file name")
     }
     require(TransferFileName.make("IMG_1234.HEIC", index: 0) == "IMG_1234.HEIC", "valid original name and format changed")
+    require(TransferFileName.edited("IMG_1234.HEIC", savedAs: "FullSizeRender.jpg") == "IMG_1234.jpg", "an edited photo must keep its own name")
+    require(TransferFileName.edited("IMG_1234.MOV", savedAs: "FullSizeRender") == "IMG_1234.MOV", "an edit without a type must keep the original name")
     require(TransferFileName.make("NUL.log", index: 0).lowercased() != "nul.log", "Windows reserved destination was kept")
 }
 

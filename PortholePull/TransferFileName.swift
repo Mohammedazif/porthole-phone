@@ -15,4 +15,12 @@ enum TransferFileName {
         let suffix = ext.isEmpty ? ".dat" : "." + ext
         return String(base.prefix(78 - suffix.count)) + suffix
     }
+
+    /// The name for an edited item. Photos calls every edit's file "FullSizeRender": it keeps
+    /// the item's own name, with the type the edit was saved as.
+    static func edited(_ original: String, savedAs rendered: String) -> String {
+        let ext = (rendered as NSString).pathExtension
+        let base = (original as NSString).deletingPathExtension
+        return ext.isEmpty || base.isEmpty ? original : base + "." + ext
+    }
 }

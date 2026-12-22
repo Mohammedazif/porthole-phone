@@ -233,6 +233,9 @@ final class PullClient: ObservableObject {
     private var matchCancellation: CancellationFlag?
     /// The thumbnails around the one the next PULL asks for.
     private var pullGrid: GridMatch.Query?
+    /// Several photos dragged at once are asked for one after another: the next ask can
+    /// arrive just before the last file is finished with here.
+    private var nextPull: (line: String, grid: GridMatch.Query?)?
     private struct DeferredLine {
         let text: String
         let queued: (() -> Void)?
@@ -284,6 +287,8 @@ final class PullClient: ObservableObject {
     private var readyToPresentReceive: (id: String, since: ContinuousClock.Instant)?
     private var lastReceiveNotice: (time: Date, percent: Int, phase: ReceiveProgress.Phase)?
     @Published private(set) var choiceIDs: [String] = []
+    /// Counts the questions: the same items can be asked about again.
+    private(set) var choiceRound = 0
     /// Files and copies that moved between this iPhone and the PC, newest first.
     typealias ActivityItem = ActivityRecord
     @Published private(set) var history: [ActivityItem] = []
@@ -1023,7 +1028,7 @@ final class PullClient: ObservableObject {
                 DispatchQueue.main.async { self.status = "No file sent" }
                 return
             }
-            self.export(asset, approved: true)
+            self.export(asset)
         }
     }
 
@@ -1864,6 +1869,7 @@ final class PullClient: ObservableObject {
         choicePending = false
         matching = false
         pullGrid = nil
+        nextPull = nil
         exporting = false
         buffer.removeAll()
         body.removeAll()
@@ -2684,6 +2690,11 @@ final class PullClient: ObservableObject {
             return
         }
         if line == "CANCEL PULL" {
+            if nextPull != nil {
+                nextPull = nil
+                send("MISS cancelled\n")
+                return
+            }
             // The desktop drains and rejects any FILE2 body already in flight.
             guard !sendingOriginal, originalReceipt == nil, matching || choicePending || exporting else { return }
             matchCancellation?.cancel()
@@ -2707,6 +2718,10 @@ final class PullClient: ObservableObject {
         guard greeted, line.hasPrefix("PULL ") else { return }
         let grid = pullGrid
         pullGrid = nil
+        if exporting, originalReceipt != nil {
+            nextPull = (line, grid)
+            return
+        }
         guard !matching, !exporting, !choicePending else { return }
         let parts = line.split(separator: " ")
         guard (3...6).contains(parts.count), let hash = UInt64(parts[1], radix: 16),
@@ -2821,7 +2836,6 @@ final class PullClient: ObservableObject {
                 } else if let asset = found.asset {
                     // One sure match goes straight to the PC, as it used to:
                     // the person is in Photos and can't see a question here.
-                    // An edited item still asks first (export checks that).
                     self.export(asset)
                 } else {
                     self.send("MISS \(found.failure.rawValue)\n")
@@ -2834,19 +2848,19 @@ final class PullClient: ObservableObject {
         }
     }
 
-    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer, edited: Bool = false) {
+    private func askToSendOriginal(_ ids: [String], to peer: TrustedPeer) {
         choicePending = true
         DispatchQueue.main.async {
             guard self.fileSendPeer?.id == peer.id else { return }
+            self.choiceRound += 1
             self.choiceIDs = ids
-            self.status = edited ? "Confirm transfer of the unedited original." : "Select the original to transfer."
+            self.status = "Select the item to transfer."
             // The person is dragging on the PC, likely in Photos: ask where
             // they'll see it. Opening Porthole shows the choice.
             guard UIApplication.shared.applicationState != .active, PhoneNotice.enabled else { return }
             let content = UNMutableNotificationContent()
-            content.title = ids.count == 1 ? "Send the original to \(self.computerName)?" : "Choose the photo to send"
-            content.body = edited ? "This item was edited. Tap to send its original."
-                                  : "Tap to check the photo before sending it to \(self.computerName)."
+            content.title = ids.count == 1 ? "Send this item to \(self.computerName)?" : "Choose the photo to send"
+            content.body = "Tap to check the photo before sending it to \(self.computerName)."
             content.sound = .default
             content.threadIdentifier = "porthole.drag"
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "porthole.drag.choose",
@@ -2869,7 +2883,7 @@ final class PullClient: ObservableObject {
         queue.asyncAfter(deadline: .now() + 120, execute: timer)
     }
 
-    private func export(_ proposedAsset: PHAsset, approved: Bool = false) {
+    private func export(_ proposedAsset: PHAsset) {
         guard let peer = transportPeer, let link = connection, greeted, !exporting else { return }
         let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard permission == .authorized || permission == .limited,
@@ -2878,13 +2892,17 @@ final class PullClient: ObservableObject {
             return
         }
         let resources = PHAssetResource.assetResources(for: asset)
-        if !approved, resources.contains(where: { $0.type == .adjustmentData || $0.type == .adjustmentBasePhoto || $0.type == .adjustmentBaseVideo }) {
-            askToSendOriginal([asset.localIdentifier], to: peer, edited: true)
-            return
-        }
         let type: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
-        guard let resource = resources.first(where: { $0.type == type }) else { send("MISS\n"); return }
-        let name = TransferFileName.make(resource.originalFilename, index: 0)
+        let editedType: PHAssetResourceType = asset.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
+        guard let original = resources.first(where: { $0.type == type }) else { send("MISS\n"); return }
+        // An edited item goes as it looks in Photos. Some changes, such as a slow-motion
+        // video's speed, have no file of their own: then the original is all there is.
+        let edited = resources.first(where: { $0.type == editedType })
+        let resource = edited ?? original
+        var filename = original.originalFilename
+        if let edited { filename = TransferFileName.edited(filename, savedAs: edited.originalFilename) }
+        let name = TransferFileName.make(filename, index: 0)
+        if edited != nil { DiagnosticLog.note("drag: sending the edited version") }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Original-" + UUID().uuidString, isDirectory: true)
         let stage: PhotoExportStaging
         do { stage = try PhotoExportStaging(file: directory.appendingPathComponent(name), sourceIdentifier: asset.localIdentifier) }
@@ -3039,7 +3057,7 @@ final class PullClient: ObservableObject {
         exporting = false
         if saved == true {
             ActivityThumbs.rememberSource(receipt.source, for: receipt.id)
-            note(receipt.name, "Original saved on \(peer.name)", file: true, incoming: false,
+            note(receipt.name, "Saved on \(peer.name)", file: true, incoming: false,
                  id: receipt.id, bytes: receipt.bytes, pc: peer.fingerprint)
             Task { _ = await ActivityThumbs.sentThumbnail(for: receipt.id) }
         }
@@ -3052,6 +3070,11 @@ final class PullClient: ObservableObject {
             case false?: self.status = "The PC could not save \(receipt.name)."
             case nil: self.status = "The PC has not confirmed saving \(receipt.name). Check the PC before retrying."
             }
+        }
+        if let next = nextPull {
+            nextPull = nil
+            pullGrid = next.grid
+            handle(next.line)
         }
     }
 

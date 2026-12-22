@@ -82,3 +82,10 @@ swiftc -O -swift-version 5 \
     "$task_root/Tests/GridMatch/main.swift" \
     -o "$test_dir/grid-match-tests"
 "$test_dir/grid-match-tests"
+
+swiftc -O -swift-version 5 \
+    "$task_root/PortholePull/DHash.swift" \
+    "$task_root/PortholePull/MatchVerdict.swift" \
+    "$task_root/Tests/MatchVerdict/main.swift" \
+    -o "$test_dir/match-verdict-tests"
+"$test_dir/match-verdict-tests"
