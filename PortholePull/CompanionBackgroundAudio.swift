@@ -1,5 +1,5 @@
 import AVFoundation
-import Foundation
+import UIKit
 
 /// Maintains the paired companion link while Porthole is in the background.
 /// The audio session mixes with the current route and always outputs silence.
@@ -12,6 +12,12 @@ final class CompanionBackgroundAudio {
     private var starting = false
     private var interrupted = false
     private var sessionActive = false
+    /// The next try to take the audio back while it's interrupted.
+    private var nextTry: DispatchWorkItem?
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    private var interruptedAt = Date.distantPast
+    /// Interruptions in quick succession, each soon after the audio was taken back.
+    private var repeats = 0
     var running: Bool { sessionActive && engine.isRunning && player.isPlaying }
 
     init?() {
@@ -41,6 +47,7 @@ final class CompanionBackgroundAudio {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        stopTrying()
         stopPlayback()
     }
 
@@ -51,29 +58,85 @@ final class CompanionBackgroundAudio {
             restartIfNeeded()
         } else {
             interrupted = false
+            repeats = 0
+            stopTrying()
             stopPlayback()
         }
     }
 
     private func restartIfNeeded() {
         guard requested, !starting, !interrupted, (!sessionActive || !engine.isRunning || !player.isPlaying) else { return }
-        starting = true
-        defer { starting = false }
-        let session = AVAudioSession.sharedInstance()
         do {
-            if !sessionActive {
-                try session.setCategory(.playback, options: [.mixWithOthers])
-                try session.setActive(true)
-                sessionActive = true
-            }
-            player.stop()
-            if !engine.isRunning { try engine.start() }
-            player.scheduleBuffer(buffer, at: nil, options: .loops)
-            player.play()
+            try startPlayback()
         } catch {
             DiagnosticLog.note("staying connected in the background: iOS refused the silent audio (\(error.localizedDescription))")
             stopPlayback()
         }
+    }
+
+    private func startPlayback() throws {
+        starting = true
+        defer { starting = false }
+        let session = AVAudioSession.sharedInstance()
+        if !sessionActive {
+            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setActive(true)
+            sessionActive = true
+        }
+        player.stop()
+        if !engine.isRunning { try engine.start() }
+        player.scheduleBuffer(buffer, at: nil, options: .loops)
+        player.play()
+    }
+
+    /// iOS doesn't always say when an interruption is over, and without audio it
+    /// pauses Porthole within seconds: the PC then gets no answer until Porthole is
+    /// opened. Background time keeps Porthole running for a while longer, and it asks
+    /// for the audio itself. The session mixes, so nothing is taken from another app.
+    private func takeAudioBack() {
+        stopTrying()
+        repeats = Date().timeIntervalSince(interruptedAt) < 60 ? min(repeats + 1, 4) : 0
+        interruptedAt = Date()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Stay connected") { [weak self] in
+            guard let self else { return }
+            DiagnosticLog.note("staying connected in the background: the audio stayed taken; iOS pauses Porthole until it's opened")
+            self.stopTrying()
+        }
+        // Taken again right after it was back: wait longer each time.
+        tryAgain(after: 0.5 * Double(1 << repeats), tries: 1)
+    }
+
+    private func tryAgain(after delay: TimeInterval, tries: Int) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.requested, self.interrupted, !self.starting else { return }
+            do {
+                try self.startPlayback()
+                self.interrupted = false
+                DiagnosticLog.note("staying connected in the background: took the audio back at try \(tries)")
+                self.stopTrying()
+            } catch {
+                self.releaseFailedStart()
+                self.tryAgain(after: 1, tries: tries + 1)
+            }
+        }
+        nextTry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// The session may be active although the engine didn't start.
+    private func releaseFailedStart() {
+        player.stop()
+        engine.stop()
+        sessionActive = false
+    }
+
+    private func stopTrying() {
+        nextTry?.cancel()
+        nextTry = nil
+        guard backgroundTask != .invalid else { return }
+        let task = backgroundTask
+        backgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
     }
 
     private func audioInterrupted(_ note: Notification) {
@@ -95,10 +158,19 @@ final class CompanionBackgroundAudio {
             sessionActive = false
             player.stop()
             engine.stop()
+            takeAudioBack()
         case .ended:
+            guard interrupted else { return } // already taken back
             DiagnosticLog.note("staying connected in the background: audio back")
             interrupted = false
             restartIfNeeded()
+            if running {
+                stopTrying()
+            } else {
+                interrupted = true
+                nextTry?.cancel()
+                tryAgain(after: 1, tries: 1)
+            }
         @unknown default:
             break
         }
