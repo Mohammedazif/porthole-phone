@@ -2893,16 +2893,8 @@ final class PullClient: ObservableObject {
         }
         let resources = PHAssetResource.assetResources(for: asset)
         let type: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
-        let editedType: PHAssetResourceType = asset.mediaType == .video ? .fullSizeVideo : .fullSizePhoto
         guard let original = resources.first(where: { $0.type == type }) else { send("MISS\n"); return }
-        // An edited item goes as it looks in Photos. Some changes, such as a slow-motion
-        // video's speed, have no file of their own: then the original is all there is.
-        let edited = resources.first(where: { $0.type == editedType })
-        let resource = edited ?? original
-        var filename = original.originalFilename
-        if let edited { filename = TransferFileName.edited(filename, savedAs: edited.originalFilename) }
-        let name = TransferFileName.make(filename, index: 0)
-        if edited != nil { DiagnosticLog.note("drag: sending the edited version") }
+        let name = TransferFileName.make(original.originalFilename, index: 0)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Original-" + UUID().uuidString, isDirectory: true)
         let stage: PhotoExportStaging
         do { stage = try PhotoExportStaging(file: directory.appendingPathComponent(name), sourceIdentifier: asset.localIdentifier) }
@@ -2912,19 +2904,22 @@ final class PullClient: ObservableObject {
         let monitor = DispatchSource.makeTimerSource(queue: queue)
         monitor.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         monitor.setEventHandler { [weak self, weak stage] in
-            guard let self, let stage, self.originalDownload === stage,
-                  !stage.canReadSource(verifyExistence: true) else { return }
-            self.cancelRevokedOriginal(stage, peer: peer)
+            guard let self, let stage, self.originalDownload === stage else { return }
+            guard stage.canReadSource(verifyExistence: true) else {
+                self.cancelRevokedOriginal(stage, peer: peer)
+                return
+            }
+            // A long video takes a while to export or to come from iCloud. The PC goes on
+            // waiting while it hears this.
+            if !self.sendingOriginal, stage.reportDue() { DiagnosticLog.note("drag: preparing \(name)") }
         }
         originalAccessMonitor = monitor
         monitor.resume()
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
         armOriginalDeadline(stage, peer: peer)
         DispatchQueue.main.async {
             if self.fileSendPeer?.id == peer.id { self.status = "Preparing \(name) for transfer" }
         }
-        stage.start(resource: resource, options: options) { [weak self, weak stage] size in
+        stage.startShown(asset, resources: resources, original: original) { [weak self, weak stage] size, filename in
             guard let self, let stage else { return }
             self.queue.async {
                 guard self.connection === link, self.originalDownload === stage else { return }
@@ -2937,7 +2932,7 @@ final class PullClient: ObservableObject {
                     self.failOriginalPreparation(stage, peer: peer, reason: "Unable to read the original from Photos.")
                     return
                 }
-                self.streamOriginal(stage, name: name, size: size, peer: peer, link: link)
+                self.streamOriginal(stage, name: TransferFileName.make(filename, index: 0), size: size, peer: peer, link: link)
             }
         }
     }
