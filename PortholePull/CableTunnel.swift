@@ -120,10 +120,14 @@ final class CableTunnel {
         read(link)
     }
 
+    /// The most passed on at once. A video moves through here whole, and each piece waits
+    /// for the one before it.
+    private static let pieceSize = 1 << 20
+
     /// Reads from the PC for as long as the link lasts: the hello first, then
     /// what goes to the app's connection once joined.
     private func read(_ link: Link) {
-        link.outer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+        link.outer.receive(minimumIncompleteLength: 1, maximumLength: Self.pieceSize) { [weak self] data, _, complete, error in
             guard let self else { return }
             let ended = complete || error != nil
             if let data, !data.isEmpty {
@@ -202,7 +206,7 @@ final class CableTunnel {
     }
 
     private func pipe(from inner: NWConnection, to link: Link) {
-        inner.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+        inner.receive(minimumIncompleteLength: 1, maximumLength: Self.pieceSize) { [weak self] data, _, complete, error in
             guard let self else { return }
             let ended = complete || error != nil
             guard let data, !data.isEmpty else {

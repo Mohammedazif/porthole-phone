@@ -231,6 +231,8 @@ final class PullClient: ObservableObject {
         }
     }
     private var matchCancellation: CancellationFlag?
+    /// The thumbnails around the one the next PULL asks for.
+    private var pullGrid: GridMatch.Query?
     private struct DeferredLine {
         let text: String
         let queued: (() -> Void)?
@@ -1861,6 +1863,7 @@ final class PullClient: ObservableObject {
         pendingClipboardGeneration = nil
         choicePending = false
         matching = false
+        pullGrid = nil
         exporting = false
         buffer.removeAll()
         body.removeAll()
@@ -2697,7 +2700,13 @@ final class PullClient: ObservableObject {
             }
             return
         }
+        if line.hasPrefix("GRID ") {
+            pullGrid = greeted ? GridMatch.Query(line: line) : nil
+            return
+        }
         guard greeted, line.hasPrefix("PULL ") else { return }
+        let grid = pullGrid
+        pullGrid = nil
         guard !matching, !exporting, !choicePending else { return }
         let parts = line.split(separator: " ")
         guard (3...6).contains(parts.count), let hash = UInt64(parts[1], radix: 16),
@@ -2726,7 +2735,7 @@ final class PullClient: ObservableObject {
               parts.count < 6 || screen != nil else { send("MISS invalid-preview\n"); return }
         guard thumb != nil || screen != nil else { send("MISS preview-required\n"); return }
         matchOriginal(index: index, hash: hash, aspect: aspect, thumb: thumb,
-                      detail: detail, screen: screen, peer: peer)
+                      detail: detail, screen: screen, grid: grid, peer: peer)
     }
 
     /// Connection check from the PC: "CHECK? <id> <R|S|RS>". R asks whether a file from
@@ -2753,7 +2762,7 @@ final class PullClient: ObservableObject {
     }
 
     private func matchOriginal(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,
-                               detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer) {
+                               detail: [Double]?, screen: PhotoIndex.Screen?, grid: GridMatch.Query?, peer: TrustedPeer) {
         matching = true
         let cancellation = CancellationFlag()
         matchCancellation = cancellation
@@ -2763,7 +2772,7 @@ final class PullClient: ObservableObject {
             case .ready:
                 if self.fileSendPeer?.id == peer.id { self.status = "Identifying photo or video" }
                 self.runPhotoMatch(index: index, hash: hash, aspect: aspect, thumb: thumb,
-                                   detail: detail, screen: screen, peer: peer, cancellation: cancellation)
+                                   detail: detail, screen: screen, grid: grid, peer: peer, cancellation: cancellation)
                 return
             case .preparing:
                 self.rejectUnreadyPhotoMatch(peer, cancellation: cancellation, reason: "photo-library-preparing",
@@ -2790,9 +2799,10 @@ final class PullClient: ObservableObject {
     }
 
     private func runPhotoMatch(index: PhotoIndex, hash: UInt64, aspect: Double, thumb: [Double]?,
-                              detail: [Double]?, screen: PhotoIndex.Screen?, peer: TrustedPeer, cancellation: CancellationFlag) {
+                              detail: [Double]?, screen: PhotoIndex.Screen?, grid: GridMatch.Query?, peer: TrustedPeer,
+                              cancellation: CancellationFlag) {
         matchQueue.async {
-            let found = index.match(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
+            let found = index.match(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen, grid: grid,
                                     isCancelled: { cancellation.cancelled }) { [weak self] text in
                 DispatchQueue.main.async { [weak self] in
                     if !cancellation.cancelled, self?.fileSendPeer?.id == peer.id { self?.status = text }

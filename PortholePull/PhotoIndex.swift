@@ -48,6 +48,9 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
     // same lock as the photo snapshot, and clear it with a permission change.
     private var fitKey = ""
     private var fitCells: [[UInt8]] = []
+    // Held while the orders Photos shows are read, so a drag waits for a read under way.
+    private let gridLock = NSLock()
+    private var gridPlaces: GridPlaces?
     private static let photoPixelBudget = 128 * 1024 * 1024
     private static let videoPixelBudget = 48 * 1024 * 1024
     private static let maxPhotoEntries = 80_000
@@ -268,7 +271,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
 
     /// The picture the PC cut out first, then the whole screen; photos, then videos.
     func match(hash: UInt64, aspect: Double, thumb: [Double]?, detail: [Double]? = nil,
-               screen: Screen? = nil, isCancelled: @escaping () -> Bool = { false },
+               screen: Screen? = nil, grid: GridMatch.Query? = nil, isCancelled: @escaping () -> Bool = { false },
                progress: ((String) -> Void)? = nil) -> Match {
         guard (0.05...20).contains(aspect), screen.map({ (0.05...20).contains($0.aspect) }) ?? true else {
             return Match()
@@ -280,8 +283,28 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
         let authorized = { !isCancelled() && self.isCurrent(generation) }
         let current = { DispatchTime.now() < deadline && authorized() }
         guard current() else { return Match() }
+        // The thumbnails around it name its place in the library. Only when they don't is it
+        // searched for on its own.
+        var placed = GridResult()
+        if let grid {
+            placed = matchGrid(grid, aspect: aspect, thumb: thumb, detail: detail, current: current)
+            if authorized(), placed.match.asset != nil || !placed.match.choices.isEmpty { return placed.match }
+        }
+        guard current() else { return authorized() ? Match(failure: .timedOut) : Match(failure: .libraryUpdated) }
         var result = matchCurrent(hash: hash, aspect: aspect, thumb: thumb, detail: detail, screen: screen,
                                   deadline: deadline, current: current, progress: progress)
+        if !placed.match.note.isEmpty {
+            result.note = placed.match.note + (result.note.isEmpty ? "" : "; " + result.note)
+        }
+        if let near = placed.near {
+            // Two searches that disagree are not one sure match: the person chooses.
+            if let asset = result.asset, asset.localIdentifier != near {
+                result.asset = nil
+                result.choices = [near, asset.localIdentifier]
+            } else if !result.choices.isEmpty, !result.choices.contains(near) {
+                result.choices = [near] + result.choices.prefix(3)
+            }
+        }
         guard authorized() else { return Match(failure: .libraryUpdated) }
         if DispatchTime.now() >= deadline, !result.videoUnavailable {
             result.asset = nil
@@ -296,6 +319,161 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             else if preparing { result.failure = .videosPreparing }
             else if unavailable { result.failure = .videosUnavailable }
         }
+        return result
+    }
+
+    // MARK: The place in Photos' grid
+
+    /// Every order Photos can show the library in, as indexes into one list of items.
+    private final class GridPlaces {
+        let libraryGeneration: Int
+        let photosGeneration: Int
+        let library: GridMatch.Library
+        let orders: [GridMatch.Order]
+        /// Identifiers by index: the indexed photos, then items without a small copy.
+        let ids: [String]
+
+        init(libraryGeneration: Int, photosGeneration: Int, library: GridMatch.Library,
+             orders: [GridMatch.Order], ids: [String]) {
+            self.libraryGeneration = libraryGeneration
+            self.photosGeneration = photosGeneration
+            self.library = library
+            self.orders = orders
+            self.ids = ids
+        }
+    }
+
+    private struct GridResult {
+        var match = Match()
+        /// The item at the best place, when the place is likely but not sure.
+        var near: String?
+    }
+
+    private static let maxAlbums = 400
+    private static let maxOrderItems = 600_000
+
+    /// Reads the orders ahead of the first drag.
+    private func warmGrid(generation: Int) {
+        indexQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.places(wait: 30) { self.isCurrent(generation) }
+        }
+    }
+
+    /// The orders for the library as it is now; read again only after it changed.
+    private func places(wait: TimeInterval, current: @escaping () -> Bool) -> GridPlaces? {
+        guard gridLock.lock(before: Date(timeIntervalSinceNow: wait)) else { return nil }
+        defer { gridLock.unlock() }
+        lock.lock()
+        let items = photos, library = libraryGeneration, version = photosGeneration
+        lock.unlock()
+        if let gridPlaces, gridPlaces.libraryGeneration == library, gridPlaces.photosGeneration == version { return gridPlaces }
+        guard !items.isEmpty, current() else { return nil }
+        let pictures: GridMatch.Library
+        if let gridPlaces, gridPlaces.photosGeneration == version {
+            pictures = gridPlaces.library
+        } else {
+            gridPlaces = nil
+            pictures = GridMatch.Library(items.map { GridMatch.Picture(luma: $0.luma, width: $0.gridW, height: $0.gridH) })
+        }
+        var ids = items.map(\.localIdentifier)
+        var numbers = [String: Int32](minimumCapacity: ids.count)
+        for (index, id) in ids.enumerated() { numbers[id] = Int32(index) }
+        var orders: [GridMatch.Order] = []
+        var total = 0
+        /// One order as Photos has it. Items without a small copy keep their place.
+        func add(_ name: String, _ assets: PHFetchResult<PHAsset>, withoutScreenshots: Bool) {
+            guard assets.count > 1, total + assets.count <= Self.maxOrderItems else { return }
+            var order = [Int32](), plain = [Int32]()
+            order.reserveCapacity(assets.count)
+            assets.enumerateObjects { asset, at, stop in
+                if at.isMultiple(of: 512), !current() { stop.pointee = true; return }
+                let id = asset.localIdentifier
+                let number: Int32
+                if let known = numbers[id] {
+                    number = known
+                } else {
+                    number = Int32(ids.count)
+                    numbers[id] = number
+                    ids.append(id)
+                }
+                order.append(number)
+                if withoutScreenshots, !asset.mediaSubtypes.contains(.photoScreenshot) { plain.append(number) }
+            }
+            total += order.count
+            orders.append(GridMatch.Order(name: name, items: order))
+            // Photos can hide screenshots from the library.
+            if withoutScreenshots, plain.count > 1, plain.count < order.count {
+                total += plain.count
+                orders.append(GridMatch.Order(name: name + " without screenshots", items: plain))
+            }
+        }
+        let byDate = PHFetchOptions()
+        byDate.predicate = NSPredicate(format: "mediaType == %d || mediaType == %d",
+                                       PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        byDate.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        autoreleasepool { add("library", PHAsset.fetchAssets(with: byDate), withoutScreenshots: true) }
+        var albums = 0
+        for kind in [PHAssetCollectionType.smartAlbum, .album] {
+            let collections = PHAssetCollection.fetchAssetCollections(with: kind, subtype: .any, options: nil)
+            collections.enumerateObjects { album, _, stop in
+                guard current(), albums < Self.maxAlbums else { stop.pointee = true; return }
+                guard album.assetCollectionSubtype != .smartAlbumAllHidden else { return }
+                albums += 1
+                let recents = album.assetCollectionSubtype == .smartAlbumUserLibrary
+                // Names stay off the log: they can be private.
+                autoreleasepool {
+                    add(recents ? "recents" : "album", PHAsset.fetchAssets(in: album, options: nil), withoutScreenshots: recents)
+                }
+            }
+        }
+        guard current(), !orders.isEmpty else { return nil }
+        let made = GridPlaces(libraryGeneration: library, photosGeneration: version, library: pictures,
+                              orders: orders, ids: ids)
+        gridPlaces = made
+        return made
+    }
+
+    private func matchGrid(_ grid: GridMatch.Query, aspect: Double, thumb: [Double]?, detail: [Double]?,
+                           current: @escaping () -> Bool) -> GridResult {
+        let started = DispatchTime.now()
+        // The search for the one thumbnail needs its share of the time too.
+        guard let places = self.places(wait: 4, current: current) else { return GridResult(match: Match(note: "grid not ready")) }
+        let readMs = Parallel.ms(since: started)
+        let found = GridMatch.find(grid, in: places.library, orders: places.orders, current: current)
+        var result = GridResult(match: Match(note: found.note + " ms orders \(readMs) find \(Parallel.ms(since: started) - readMs)"))
+        guard current() else { return result }
+        func asset(_ item: Int) -> PHAsset? {
+            PHAsset.fetchAssets(withLocalIdentifiers: [places.ids[item]], options: nil).firstObject
+        }
+        if let item = found.item {
+            result.match.asset = asset(item)
+            return result
+        }
+        if let near = found.near, asset(near) != nil { result.near = places.ids[near] }
+        guard found.choices.count > 1 else { return result }
+        lock.lock()
+        let items = photos, same = photosGeneration == places.photosGeneration
+        lock.unlock()
+        // Neighbours in a burst: a sharper look at just these, taken only if it agrees with the place.
+        if same, let thumb, thumb.count == PictureHash.thumbSide * PictureHash.thumbSide,
+           found.choices.allSatisfy({ $0 < items.count }) {
+            let side = PictureHash.thumbSide, query = PictureHash.pattern(thumb, side: side)
+            let ranked = found.choices.map {
+                Self.scored(items[$0], aspect: aspect, alongs: PictureHash.alongs, query: query, side: side)
+            }.sorted { $0.score > $1.score }
+            let position = Dictionary(found.choices.map { (items[$0].localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+            let verdict = closerLook(ranked, items: items, at: position,
+                                     placement: { .crop(aspect: aspect, along: $0.along) },
+                                     detail: detail, thumb: thumb, current: current)
+            result.match.note += " " + verdict.note
+            if let id = verdict.id, id == places.ids[found.choices[0]] {
+                result.match.asset = asset(found.choices[0])
+                if result.match.asset != nil { return result }
+            }
+        }
+        let choices = found.choices.filter { asset($0) != nil }.map { places.ids[$0] }
+        if choices.count > 1 { result.match.choices = choices }
         return result
     }
 
@@ -1077,6 +1255,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
             self.ready = true
             self.status = Self.readyStatus(photos: count, videos: videoCount)
         }
+        warmGrid(generation: generation)
         return true
     }
 
@@ -1163,6 +1342,7 @@ final class PhotoIndex: NSObject, ObservableObject, PHPhotoLibraryChangeObserver
                     self.ready = true
                     self.status = total == 0 ? "No accessible media in the photo library"
                         : Self.readyStatus(photos: finished.count, videos: self.videoCount)
+                    self.warmGrid(generation: generation)
                     self.indexVideos(photoCount: finished.count, generation: generation,
                                      movieGeneration: movieGeneration, diskCache: diskCache)
                 }

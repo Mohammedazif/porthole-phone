@@ -74,3 +74,11 @@ swiftc -swift-version 5 \
     "$task_root/Tests/Widgets/main.swift" \
     -o "$test_dir/widget-tests"
 "$test_dir/widget-tests"
+
+swiftc -O -swift-version 5 \
+    "$task_root/PortholePull/DHash.swift" \
+    "$task_root/PortholePull/Parallel.swift" \
+    "$task_root/PortholePull/GridMatch.swift" \
+    "$task_root/Tests/GridMatch/main.swift" \
+    -o "$test_dir/grid-match-tests"
+"$test_dir/grid-match-tests"
